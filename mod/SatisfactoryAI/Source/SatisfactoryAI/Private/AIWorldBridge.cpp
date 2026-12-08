@@ -24,6 +24,7 @@
 #include "FGSchematic.h"
 #include "FGSchematicManager.h"
 #include "GameFramework/PlayerController.h"
+#include "GameFramework/PlayerState.h"
 #include "Hologram/FGBuildableHologram.h"
 #include "Hologram/FGConveyorBeltHologram.h"
 #include "Hologram/FGHologram.h"
@@ -88,6 +89,11 @@ UWorld* FAIWorldBridge::GetGameWorld() const
     return nullptr;
 }
 
+bool FAIWorldBridge::IsDedicatedServer(UWorld* World)
+{
+    return World && World->GetNetMode() == NM_DedicatedServer;
+}
+
 AFGCharacterPlayer* FAIWorldBridge::GetPrimaryPioneer(UWorld* World) const
 {
     if (!World)
@@ -106,6 +112,111 @@ AFGCharacterPlayer* FAIWorldBridge::GetPrimaryPioneer(UWorld* World) const
         return *It;
     }
     return nullptr;
+}
+
+AActor* FAIWorldBridge::EnsureAIAgentActor(UWorld* World)
+{
+    if (!World)
+    {
+        return nullptr;
+    }
+    if (AIAgentActor.IsValid() && AIAgentActor->GetWorld() == World && AIInventory.IsValid())
+    {
+        return AIAgentActor.Get();
+    }
+
+    FActorSpawnParameters Params;
+    Params.Name = TEXT("SatisfactoryAI_AgentAnchor");
+    Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+
+    // Anchor at HUB or world origin so resource node radius starts near the base
+    FVector SpawnLoc = FVector::ZeroVector;
+    for (TActorIterator<AFGBuildable> It(World); It; ++It)
+    {
+        if (NormalizeClassName(It->GetClass()).Contains(TEXT("Hub")))
+        {
+            SpawnLoc = It->GetActorLocation();
+            break;
+        }
+    }
+
+    AActor* Anchor = World->SpawnActor<AActor>(AActor::StaticClass(), SpawnLoc, FRotator::ZeroRotator, Params);
+    if (!Anchor)
+    {
+        return nullptr;
+    }
+
+    USceneComponent* RootComp = NewObject<USceneComponent>(Anchor, TEXT("AIRoot"));
+    RootComp->RegisterComponent();
+    Anchor->SetRootComponent(RootComp);
+    Anchor->SetActorLocation(SpawnLoc);
+
+    UFGInventoryComponent* Inv = NewObject<UFGInventoryComponent>(Anchor, TEXT("AIInventory"));
+    Inv->RegisterComponent();
+    Inv->Resize(64);
+
+    AIAgentActor = Anchor;
+    AIInventory = Inv;
+    UE_LOG(LogTemp, Log, TEXT("[SatisfactoryAI] Spawned dedicated-server AI anchor & inventory at %s"), *SpawnLoc.ToString());
+    return Anchor;
+}
+
+AActor* FAIWorldBridge::GetAIOwnerActor(UWorld* World)
+{
+    if (!World)
+    {
+        return nullptr;
+    }
+    if (IsDedicatedServer(World))
+    {
+        return EnsureAIAgentActor(World);
+    }
+    if (AFGCharacterPlayer* Pioneer = GetPrimaryPioneer(World))
+    {
+        return Pioneer;
+    }
+    return EnsureAIAgentActor(World);
+}
+
+UFGInventoryComponent* FAIWorldBridge::GetAIInventory(UWorld* World)
+{
+    if (!World)
+    {
+        return nullptr;
+    }
+    if (IsDedicatedServer(World))
+    {
+        EnsureAIAgentActor(World);
+        return AIInventory.Get();
+    }
+    if (AFGCharacterPlayer* Pioneer = GetPrimaryPioneer(World))
+    {
+        return Pioneer->GetInventory();
+    }
+    EnsureAIAgentActor(World);
+    return AIInventory.Get();
+}
+
+FVector FAIWorldBridge::GetAIPosition(UWorld* World)
+{
+    if (AActor* Owner = GetAIOwnerActor(World))
+    {
+        return Owner->GetActorLocation();
+    }
+    return FVector::ZeroVector;
+}
+
+void FAIWorldBridge::SetAIPosition(UWorld* World, const FVector& NewLocation)
+{
+    if (!World)
+    {
+        return;
+    }
+    // On dedicated servers, only move the AI anchor actor so human observers are never teleported
+    if (AActor* Owner = GetAIOwnerActor(World))
+    {
+        Owner->SetActorLocation(NewLocation);
+    }
 }
 
 FString FAIWorldBridge::NormalizeClassName(const UClass* Class)
@@ -198,7 +309,7 @@ bool FAIWorldBridge::HasInventoryItems(
 {
     if (!Inventory)
     {
-        OutMissing = TEXT("Pioneer inventory unavailable");
+        OutMissing = TEXT("AI inventory unavailable");
         return false;
     }
     for (const FItemAmount& Req : Required)
@@ -369,23 +480,42 @@ FAIResponse FAIWorldBridge::BuildWorldState()
         return FAIResponse::Error(503, TEXT("No active game world loaded"));
     }
 
-    AFGCharacterPlayer* Pioneer = GetPrimaryPioneer(World);
+    const bool bDedicated = IsDedicatedServer(World);
+    UFGInventoryComponent* Inventory = GetAIInventory(World);
+    const FVector AILoc = GetAIPosition(World);
+
     AFGSchematicManager* SchematicMgr = AFGSchematicManager::Get(World);
     AFGRecipeManager* RecipeMgr = AFGRecipeManager::Get(World);
     AFGCircuitSubsystem* CircuitSub = AFGCircuitSubsystem::Get(World);
 
     TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
     Root->SetStringField(TEXT("mode"), TEXT("live_mod"));
+    Root->SetStringField(TEXT("net_mode"), bDedicated ? TEXT("dedicated_server") : TEXT("standalone"));
     Root->SetNumberField(TEXT("game_time_seconds"), World->GetTimeSeconds());
 
-    // 1. Pioneer
+    // 1. AI Pioneer / Virtual Agent State
     TSharedPtr<FJsonObject> PioneerObj = MakeShared<FJsonObject>();
-    const FVector PioneerLoc = Pioneer ? Pioneer->GetActorLocation() : FVector::ZeroVector;
-    PioneerObj->SetObjectField(TEXT("position"), MakeVectorJson(PioneerLoc));
-    PioneerObj->SetObjectField(
-        TEXT("inventory"),
-        SerializeInventory(Pioneer ? Pioneer->GetInventory() : nullptr));
+    PioneerObj->SetObjectField(TEXT("position"), MakeVectorJson(AILoc));
+    PioneerObj->SetObjectField(TEXT("inventory"), SerializeInventory(Inventory));
     Root->SetObjectField(TEXT("pioneer"), PioneerObj);
+
+    // 1b. Connected Human Observers (read-only metadata)
+    TArray<TSharedPtr<FJsonValue>> ObserversArr;
+    for (FConstPlayerControllerIterator It = World->GetPlayerControllerIterator(); It; ++It)
+    {
+        APlayerController* PC = It->Get();
+        if (!PC)
+        {
+            continue;
+        }
+        TSharedPtr<FJsonObject> ObsObj = MakeShared<FJsonObject>();
+        const FString Name = PC->PlayerState ? PC->PlayerState->GetPlayerName() : PC->GetName();
+        ObsObj->SetStringField(TEXT("name"), Name);
+        const FVector ObsLoc = PC->GetPawn() ? PC->GetPawn()->GetActorLocation() : FVector::ZeroVector;
+        ObsObj->SetObjectField(TEXT("position"), MakeVectorJson(ObsLoc));
+        ObserversArr.Add(MakeShared<FJsonValueObject>(ObsObj));
+    }
+    Root->SetArrayField(TEXT("observers"), ObserversArr);
 
     // 2. Progression
     TSharedPtr<FJsonObject> ProgObj = MakeShared<FJsonObject>();
@@ -511,13 +641,13 @@ FAIResponse FAIWorldBridge::BuildWorldState()
     PowerObj->SetBoolField(TEXT("fuse_tripped"), bAnyFuseTripped);
     Root->SetObjectField(TEXT("power"), PowerObj);
 
-    // 4. Nearby resource nodes (within 500m of pioneer to keep payload compact)
+    // 4. Nearby resource nodes (within 500m of AI anchor to keep payload compact)
     constexpr double NodeSearchRadiusCm = 50000.0;
     TArray<TSharedPtr<FJsonValue>> NodesArr;
     for (TActorIterator<AFGResourceNode> It(World); It; ++It)
     {
         AFGResourceNode* Node = *It;
-        if (!Node || FVector::Dist(PioneerLoc, Node->GetActorLocation()) > NodeSearchRadiusCm)
+        if (!Node || FVector::Dist(AILoc, Node->GetActorLocation()) > NodeSearchRadiusCm)
         {
             continue;
         }
@@ -636,10 +766,10 @@ FAIResponse FAIWorldBridge::BuildWorldState()
 FAIResponse FAIWorldBridge::ExecuteMine(const TSharedPtr<FJsonObject>& Body)
 {
     UWorld* World = GetGameWorld();
-    AFGCharacterPlayer* Pioneer = GetPrimaryPioneer(World);
-    if (!World || !Pioneer || !Pioneer->GetInventory())
+    UFGInventoryComponent* Inventory = GetAIInventory(World);
+    if (!World || !Inventory)
     {
-        return FAIResponse::Error(503, TEXT("World or pioneer not ready"));
+        return FAIResponse::Error(503, TEXT("World or AI inventory not ready"));
     }
 
     const FString NodeId = Body->GetStringField(TEXT("node_id"));
@@ -650,11 +780,10 @@ FAIResponse FAIWorldBridge::ExecuteMine(const TSharedPtr<FJsonObject>& Body)
         return FAIResponse::Error(400, FString::Printf(TEXT("Unknown resource node: %s"), *NodeId));
     }
 
-    // Move pioneer next to the node so the video shows the pioneer mining there
-    Pioneer->SetActorLocation(Node->GetActorLocation() + FVector(0.0, 0.0, 150.0));
+    SetAIPosition(World, Node->GetActorLocation() + FVector(0.0, 0.0, 150.0));
     TSubclassOf<UFGItemDescriptor> ResClass = Node->GetResourceClass();
     FInventoryStack Stack(Amount, ResClass);
-    Pioneer->GetInventory()->AddStack(Stack, true);
+    Inventory->AddStack(Stack, true);
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("item"), ItemShortName(ResClass));
@@ -668,10 +797,10 @@ FAIResponse FAIWorldBridge::ExecuteMine(const TSharedPtr<FJsonObject>& Body)
 FAIResponse FAIWorldBridge::ExecuteCraft(const TSharedPtr<FJsonObject>& Body)
 {
     UWorld* World = GetGameWorld();
-    AFGCharacterPlayer* Pioneer = GetPrimaryPioneer(World);
-    if (!World || !Pioneer || !Pioneer->GetInventory())
+    UFGInventoryComponent* Inventory = GetAIInventory(World);
+    if (!World || !Inventory)
     {
-        return FAIResponse::Error(503, TEXT("World or pioneer not ready"));
+        return FAIResponse::Error(503, TEXT("World or AI inventory not ready"));
     }
 
     const FString RecipeName = Body->GetStringField(TEXT("recipe"));
@@ -689,18 +818,18 @@ FAIResponse FAIWorldBridge::ExecuteCraft(const TSharedPtr<FJsonObject>& Body)
     }
 
     FString Missing;
-    if (!HasInventoryItems(Pioneer->GetInventory(), Ingredients, Missing))
+    if (!HasInventoryItems(Inventory, Ingredients, Missing))
     {
         return FAIResponse::Error(409, Missing);
     }
 
-    RemoveInventoryItems(Pioneer->GetInventory(), Ingredients);
+    RemoveInventoryItems(Inventory, Ingredients);
     TArray<FItemAmount> Products = UFGRecipe::GetProducts(Recipe);
     for (FItemAmount& Prod : Products)
     {
         Prod.Amount *= Count;
     }
-    AddInventoryItems(Pioneer->GetInventory(), Products);
+    AddInventoryItems(Inventory, Products);
 
     return FAIResponse::Ok(FString::Printf(TEXT("Crafted %dx %s"), Count, *RecipeShortName(Recipe)));
 }
@@ -711,10 +840,11 @@ FAIResponse FAIWorldBridge::ExecuteCraft(const TSharedPtr<FJsonObject>& Body)
 FAIResponse FAIWorldBridge::ExecuteBuild(const TSharedPtr<FJsonObject>& Body)
 {
     UWorld* World = GetGameWorld();
-    AFGCharacterPlayer* Pioneer = GetPrimaryPioneer(World);
-    if (!World || !Pioneer || !Pioneer->GetInventory())
+    AActor* Owner = GetAIOwnerActor(World);
+    UFGInventoryComponent* Inventory = GetAIInventory(World);
+    if (!World || !Owner || !Inventory)
     {
-        return FAIResponse::Error(503, TEXT("World or pioneer not ready"));
+        return FAIResponse::Error(503, TEXT("World or AI owner not ready"));
     }
 
     const FString BuildableType = Body->GetStringField(TEXT("type"));
@@ -726,15 +856,14 @@ FAIResponse FAIWorldBridge::ExecuteBuild(const TSharedPtr<FJsonObject>& Body)
 
     const TArray<FItemAmount> Cost = UFGRecipe::GetIngredients(Recipe);
     FString Missing;
-    if (!HasInventoryItems(Pioneer->GetInventory(), Cost, Missing))
+    if (!HasInventoryItems(Inventory, Cost, Missing))
     {
         return FAIResponse::Error(409, Missing);
     }
 
-    FVector Location = ReadVectorJson(Body->GetObjectField(TEXT("position")), Pioneer->GetActorLocation() + FVector(400, 0, 0));
+    FVector Location = ReadVectorJson(Body->GetObjectField(TEXT("position")), GetAIPosition(World) + FVector(400, 0, 0));
     const float Yaw = Body->HasField(TEXT("yaw")) ? static_cast<float>(Body->GetNumberField(TEXT("yaw"))) : 0.0f;
 
-    // Optional resource node attachment for miners/extractors
     if (Body->HasField(TEXT("node_id")) && !Body->GetStringField(TEXT("node_id")).IsEmpty())
     {
         AFGResourceNode* Node = FindResourceNodeById(World, Body->GetStringField(TEXT("node_id")));
@@ -749,7 +878,7 @@ FAIResponse FAIWorldBridge::ExecuteBuild(const TSharedPtr<FJsonObject>& Body)
         Location = Node->GetActorLocation();
     }
 
-    AFGHologram* Hologram = AFGHologram::SpawnHologramFromRecipe(Recipe, Pioneer, Location, Pioneer);
+    AFGHologram* Hologram = AFGHologram::SpawnHologramFromRecipe(Recipe, Owner, Location, Cast<APawn>(Owner));
     if (!Hologram)
     {
         return FAIResponse::Error(500, TEXT("Failed to spawn hologram from recipe"));
@@ -772,7 +901,8 @@ FAIResponse FAIWorldBridge::ExecuteBuild(const TSharedPtr<FJsonObject>& Body)
         return FAIResponse::Error(409, TEXT("Hologram::Construct failed (check clearance or terrain)"));
     }
 
-    RemoveInventoryItems(Pioneer->GetInventory(), Cost);
+    RemoveInventoryItems(Inventory, Cost);
+    SetAIPosition(World, Built->GetActorLocation());
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("id"), Built->GetName());
@@ -787,10 +917,10 @@ FAIResponse FAIWorldBridge::ExecuteBuild(const TSharedPtr<FJsonObject>& Body)
 FAIResponse FAIWorldBridge::ExecuteConfigure(const TSharedPtr<FJsonObject>& Body)
 {
     UWorld* World = GetGameWorld();
-    AFGCharacterPlayer* Pioneer = GetPrimaryPioneer(World);
-    if (!World || !Pioneer)
+    UFGInventoryComponent* Inventory = GetAIInventory(World);
+    if (!World)
     {
-        return FAIResponse::Error(503, TEXT("World or pioneer not ready"));
+        return FAIResponse::Error(503, TEXT("World not ready"));
     }
 
     const FString BuildingId = Body->GetStringField(TEXT("building_id"));
@@ -824,7 +954,7 @@ FAIResponse FAIWorldBridge::ExecuteConfigure(const TSharedPtr<FJsonObject>& Body
         }
     }
 
-    if (Body->HasField(TEXT("collect_output")) && Body->GetBoolField(TEXT("collect_output")) && Pioneer->GetInventory())
+    if (Body->HasField(TEXT("collect_output")) && Body->GetBoolField(TEXT("collect_output")) && Inventory)
     {
         UFGInventoryComponent* OutInv = nullptr;
         if (AFGBuildableManufacturer* Manuf = Cast<AFGBuildableManufacturer>(Building))
@@ -848,7 +978,7 @@ FAIResponse FAIWorldBridge::ExecuteConfigure(const TSharedPtr<FJsonObject>& Body
             {
                 if (Stack.HasItems())
                 {
-                    const int32 Added = Pioneer->GetInventory()->AddStack(Stack, true);
+                    const int32 Added = Inventory->AddStack(Stack, true);
                     if (Added > 0)
                     {
                         OutInv->Remove(Stack.Item.GetItemClass(), Added);
@@ -867,10 +997,10 @@ FAIResponse FAIWorldBridge::ExecuteConfigure(const TSharedPtr<FJsonObject>& Body
 FAIResponse FAIWorldBridge::ExecuteConnectBelt(const TSharedPtr<FJsonObject>& Body)
 {
     UWorld* World = GetGameWorld();
-    AFGCharacterPlayer* Pioneer = GetPrimaryPioneer(World);
-    if (!World || !Pioneer)
+    AActor* Owner = GetAIOwnerActor(World);
+    if (!World || !Owner)
     {
-        return FAIResponse::Error(503, TEXT("World or pioneer not ready"));
+        return FAIResponse::Error(503, TEXT("World or AI owner not ready"));
     }
 
     AFGBuildable* From = FindBuildingById(World, Body->GetStringField(TEXT("from_building")));
@@ -917,7 +1047,7 @@ FAIResponse FAIWorldBridge::ExecuteConnectBelt(const TSharedPtr<FJsonObject>& Bo
     }
 
     AFGConveyorBeltHologram* BeltHolo = Cast<AFGConveyorBeltHologram>(
-        AFGHologram::SpawnHologramFromRecipe(BeltRecipe, Pioneer, OutConn->GetComponentLocation(), Pioneer));
+        AFGHologram::SpawnHologramFromRecipe(BeltRecipe, Owner, OutConn->GetComponentLocation(), Cast<APawn>(Owner)));
     if (!BeltHolo)
     {
         return FAIResponse::Error(500, TEXT("Failed to spawn conveyor belt hologram"));
@@ -957,10 +1087,10 @@ FAIResponse FAIWorldBridge::ExecuteConnectBelt(const TSharedPtr<FJsonObject>& Bo
 FAIResponse FAIWorldBridge::ExecuteConnectWire(const TSharedPtr<FJsonObject>& Body)
 {
     UWorld* World = GetGameWorld();
-    AFGCharacterPlayer* Pioneer = GetPrimaryPioneer(World);
-    if (!World || !Pioneer)
+    AActor* Owner = GetAIOwnerActor(World);
+    if (!World || !Owner)
     {
-        return FAIResponse::Error(503, TEXT("World or pioneer not ready"));
+        return FAIResponse::Error(503, TEXT("World or AI owner not ready"));
     }
 
     AFGBuildable* From = FindBuildingById(World, Body->GetStringField(TEXT("from_building")));
@@ -984,7 +1114,7 @@ FAIResponse FAIWorldBridge::ExecuteConnectWire(const TSharedPtr<FJsonObject>& Bo
     }
 
     AFGWireHologram* WireHolo = Cast<AFGWireHologram>(
-        AFGHologram::SpawnHologramFromRecipe(WireRecipe, Pioneer, ConnA->GetComponentLocation(), Pioneer));
+        AFGHologram::SpawnHologramFromRecipe(WireRecipe, Owner, ConnA->GetComponentLocation(), Cast<APawn>(Owner)));
     if (!WireHolo)
     {
         return FAIResponse::Error(500, TEXT("Failed to spawn wire hologram"));
@@ -1044,11 +1174,11 @@ FAIResponse FAIWorldBridge::ExecuteMilestoneSelect(const TSharedPtr<FJsonObject>
 FAIResponse FAIWorldBridge::ExecuteMilestonePay(const TSharedPtr<FJsonObject>& Body)
 {
     UWorld* World = GetGameWorld();
-    AFGCharacterPlayer* Pioneer = GetPrimaryPioneer(World);
+    UFGInventoryComponent* Inventory = GetAIInventory(World);
     AFGSchematicManager* SchematicMgr = AFGSchematicManager::Get(World);
-    if (!World || !Pioneer || !Pioneer->GetInventory() || !SchematicMgr)
+    if (!World || !Inventory || !SchematicMgr)
     {
-        return FAIResponse::Error(503, TEXT("SchematicManager or pioneer not ready"));
+        return FAIResponse::Error(503, TEXT("SchematicManager or AI inventory not ready"));
     }
 
     TSubclassOf<UFGSchematic> Active = SchematicMgr->GetActiveSchematic();
@@ -1070,7 +1200,7 @@ FAIResponse FAIWorldBridge::ExecuteMilestonePay(const TSharedPtr<FJsonObject>& B
         if ((*ItemsObj)->HasField(Key))
         {
             const int32 Requested = static_cast<int32>((*ItemsObj)->GetNumberField(Key));
-            const int32 Have = Pioneer->GetInventory()->GetNumItems(Cost.ItemClass);
+            const int32 Have = Inventory->GetNumItems(Cost.ItemClass);
             const int32 PayAmt = FMath::Min(Requested, Have);
             if (PayAmt > 0)
             {
@@ -1081,10 +1211,10 @@ FAIResponse FAIWorldBridge::ExecuteMilestonePay(const TSharedPtr<FJsonObject>& B
 
     if (ToPay.Num() == 0)
     {
-        return FAIResponse::Error(409, TEXT("No matching milestone items available in pioneer inventory"));
+        return FAIResponse::Error(409, TEXT("No matching milestone items available in AI inventory"));
     }
 
-    RemoveInventoryItems(Pioneer->GetInventory(), ToPay);
+    RemoveInventoryItems(Inventory, ToPay);
     SchematicMgr->PayOffOnSchematic(Active, ToPay);
     return FAIResponse::Ok(FString::Printf(TEXT("Deposited items into %s"), *SchematicShortName(Active)));
 }
@@ -1119,7 +1249,6 @@ FAIResponse FAIWorldBridge::ExecuteMilestoneLaunch()
 // ============================================================================
 FAIResponse FAIWorldBridge::ExecuteWait(const TSharedPtr<FJsonObject>& Body)
 {
-    // In live Satisfactory, real time passes naturally; return current world time so the Python runner can sleep.
     UWorld* World = GetGameWorld();
     const double Secs = Body->HasField(TEXT("seconds")) ? Body->GetNumberField(TEXT("seconds")) : 5.0;
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
@@ -1135,16 +1264,42 @@ FAIResponse FAIWorldBridge::ExecuteCamera(const TSharedPtr<FJsonObject>& Body)
     {
         return FAIResponse::Error(503, TEXT("World not ready"));
     }
+
+    const FVector Target = ReadVectorJson(Body->GetObjectField(TEXT("target")), GetAIPosition(World));
+    const float Yaw = Body->HasField(TEXT("yaw")) ? static_cast<float>(Body->GetNumberField(TEXT("yaw"))) : 0.0f;
+    const float Pitch = Body->HasField(TEXT("pitch")) ? static_cast<float>(Body->GetNumberField(TEXT("pitch"))) : -20.0f;
+
+    // On a Dedicated Server, never hijack human observers' cameras unless observer_name explicitly opts in
+    if (IsDedicatedServer(World))
+    {
+        const FString ObserverName = Body->HasField(TEXT("observer_name")) ? Body->GetStringField(TEXT("observer_name")) : TEXT("");
+        if (!ObserverName.IsEmpty())
+        {
+            for (FConstPlayerControllerIterator It = World->GetPlayerControllerIterator(); It; ++It)
+            {
+                APlayerController* PC = It->Get();
+                if (!PC || !PC->PlayerState || !PC->PlayerState->GetPlayerName().Equals(ObserverName, ESearchCase::IgnoreCase))
+                {
+                    continue;
+                }
+                if (APawn* Pawn = PC->GetPawn())
+                {
+                    Pawn->SetActorLocation(Target + FVector(-400.0, 0.0, 300.0));
+                }
+                PC->SetControlRotation(FRotator(Pitch, Yaw, 0.0f));
+                return FAIResponse::Ok(FString::Printf(TEXT("Moved opted-in director cam '%s'"), *ObserverName));
+            }
+        }
+        SetAIPosition(World, Target);
+        return FAIResponse::Ok(TEXT("Dedicated server mode: updated AI anchor; observer cameras untouched"));
+    }
+
     APlayerController* PC = World->GetFirstPlayerController();
     AFGCharacterPlayer* Pioneer = GetPrimaryPioneer(World);
     if (!PC || !Pioneer)
     {
         return FAIResponse::Error(503, TEXT("PlayerController or Pioneer not ready"));
     }
-
-    const FVector Target = ReadVectorJson(Body->GetObjectField(TEXT("target")), Pioneer->GetActorLocation());
-    const float Yaw = Body->HasField(TEXT("yaw")) ? static_cast<float>(Body->GetNumberField(TEXT("yaw"))) : 0.0f;
-    const float Pitch = Body->HasField(TEXT("pitch")) ? static_cast<float>(Body->GetNumberField(TEXT("pitch"))) : -20.0f;
 
     Pioneer->SetActorLocation(Target + FVector(-400.0, 0.0, 300.0));
     PC->SetControlRotation(FRotator(Pitch, Yaw, 0.0f));

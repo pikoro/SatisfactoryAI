@@ -1,15 +1,16 @@
 {
   "FileVersion": 3,
   "Version": 1,
-  "VersionName": "0.1.0",
-  "SemVersion": "0.1.0",
+  "VersionName": "0.2.0",
+  "SemVersion": "0.2.0",
   "FriendlyName": "SatisfactoryAI",
-  "Description": "Local HTTP JSON bridge exposing world state and build actions for an external AI agent.",
+  "Description": "Server-side HTTP JSON bridge exposing world state and build actions for an external AI agent. Supports vanilla observer clients on dedicated servers.",
   "Category": "Modding",
   "CreatedBy": "SatisfactoryAI",
   "CanContainContent": true,
   "IsBetaVersion": true,
   "Installed": false,
+  "AcceptsAnyRemoteVersion": true,
   "Modules": [
     {
       "Name": "SatisfactoryAI",

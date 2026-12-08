@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "Dom/JsonObject.h"
 
+class AActor;
 class AFGBuildable;
 class AFGCharacterPlayer;
 class AFGResourceNode;
@@ -23,6 +24,12 @@ struct FAIResponse
 
 /**
  * GameThread bridge between the HTTP server and Satisfactory's FactoryGame subsystems.
+ *
+ * Supports both:
+ *  - Dedicated Server (NM_DedicatedServer): AI uses its own virtual anchor actor & inventory
+ *    so human observers can join with vanilla clients and fly/record freely without interference.
+ *  - Single-player / Listen Server: AI operates via the local pioneer.
+ *
  * Every public method MUST be called on ENamedThreads::GameThread.
  */
 class FAIWorldBridge
@@ -47,8 +54,20 @@ public:
     FAIResponse ExecuteCamera(const TSharedPtr<FJsonObject>& Body);
 
 private:
+    // Dedicated-server AI anchor (isolated from human observers)
+    TWeakObjectPtr<AActor> AIAgentActor;
+    TWeakObjectPtr<UFGInventoryComponent> AIInventory;
+
     UWorld* GetGameWorld() const;
+    static bool IsDedicatedServer(UWorld* World);
     AFGCharacterPlayer* GetPrimaryPioneer(UWorld* World) const;
+
+    // Unified AI actor/inventory accessors (dedicated server vs. standalone)
+    AActor* EnsureAIAgentActor(UWorld* World);
+    AActor* GetAIOwnerActor(UWorld* World);
+    UFGInventoryComponent* GetAIInventory(UWorld* World);
+    FVector GetAIPosition(UWorld* World);
+    void SetAIPosition(UWorld* World, const FVector& NewLocation);
 
     // Friendly name helpers
     static FString NormalizeClassName(const UClass* Class);
