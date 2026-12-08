@@ -12,7 +12,9 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "FGCharacterPlayer.h"
+#include "FGCircuitConnectionComponent.h"
 #include "FGCircuitSubsystem.h"
+#include "FGCreatureSubsystem.h"
 #include "FGFactoryConnectionComponent.h"
 #include "FGInventoryComponent.h"
 #include "FGPlayerController.h"
@@ -110,9 +112,9 @@ void FAIWorldBridge::EnforcePassiveCreatureHostility(UWorld* World)
         }
         if (AFGPlayerState* FGPS = Cast<AFGPlayerState>(PC->PlayerState))
         {
-            if (FGPS->GetPlayerHostilityMode() != EPlayerHostilityMode::PHM_Passive)
+            if (FGPS->GetCreatureHostility() != EPlayerHostilityMode::PHM_Passive)
             {
-                FGPS->SetPlayerHostilityMode(EPlayerHostilityMode::PHM_Passive);
+                FGPS->SetCreatureHostility(EPlayerHostilityMode::PHM_Passive);
             }
         }
     }
@@ -445,7 +447,7 @@ TSubclassOf<UFGSchematic> FAIWorldBridge::FindAvailableSchematicByName(UWorld* W
         return nullptr;
     }
     TArray<TSubclassOf<UFGSchematic>> Schematics;
-    SchematicMgr->GetAvailableSchematics(Schematics);
+    SchematicMgr->GetAvailableSchematicsOfTypes({ ESchematicType::EST_Milestone }, Schematics);
     for (TSubclassOf<UFGSchematic> Schematic : Schematics)
     {
         if (!Schematic)
@@ -564,8 +566,7 @@ FAIResponse FAIWorldBridge::BuildWorldState()
             {
                 ActiveCostsObj->SetNumberField(ItemShortName(Cost.ItemClass), Cost.Amount);
             }
-            TArray<FItemAmount> Paid;
-            SchematicMgr->GetPaidOffCostFor(Active, Paid);
+            const TArray<FItemAmount> Paid = SchematicMgr->GetPaidOffCostFor(Active);
             for (const FItemAmount& Item : Paid)
             {
                 ActivePaidObj->SetNumberField(ItemShortName(Item.ItemClass), Item.Amount);
@@ -583,7 +584,7 @@ FAIResponse FAIWorldBridge::BuildWorldState()
         }
 
         TArray<TSubclassOf<UFGSchematic>> Available;
-        SchematicMgr->GetAvailableSchematics(Available);
+        SchematicMgr->GetAvailableSchematicsOfTypes({ ESchematicType::EST_Milestone }, Available);
         for (TSubclassOf<UFGSchematic> S : Available)
         {
             if (!S || UFGSchematic::GetType(S) != ESchematicType::EST_Milestone)
@@ -680,7 +681,7 @@ FAIResponse FAIWorldBridge::BuildWorldState()
         TSharedPtr<FJsonObject> NObj = MakeShared<FJsonObject>();
         NObj->SetStringField(TEXT("id"), Node->GetName());
         NObj->SetStringField(TEXT("resource"), ItemShortName(Node->GetResourceClass()));
-        NObj->SetStringField(TEXT("purity"), PurityToString(Node->GetResoucePurity()));
+        NObj->SetStringField(TEXT("purity"), PurityToString(Node->GetResourcePurity()));
         NObj->SetObjectField(TEXT("position"), MakeVectorJson(Node->GetActorLocation()));
         NObj->SetBoolField(TEXT("occupied"), Node->IsOccupied());
         NodesArr.Add(MakeShared<FJsonValueObject>(NObj));
@@ -719,8 +720,8 @@ FAIResponse FAIWorldBridge::BuildWorldState()
         {
             TSharedPtr<FJsonObject> WireObj = MakeShared<FJsonObject>();
             WireObj->SetStringField(TEXT("id"), Wire->GetName());
-            UFGPowerConnectionComponent* C0 = Wire->GetConnection(0);
-            UFGPowerConnectionComponent* C1 = Wire->GetConnection(1);
+            UFGCircuitConnectionComponent* C0 = Wire->GetConnection(0);
+            UFGCircuitConnectionComponent* C1 = Wire->GetConnection(1);
             WireObj->SetStringField(TEXT("from_building"), (C0 && C0->GetOwner()) ? C0->GetOwner()->GetName() : TEXT(""));
             WireObj->SetStringField(TEXT("to_building"), (C1 && C1->GetOwner()) ? C1->GetOwner()->GetName() : TEXT(""));
             WiresArr.Add(MakeShared<FJsonValueObject>(WireObj));
@@ -837,7 +838,7 @@ FAIResponse FAIWorldBridge::ExecuteCraft(const TSharedPtr<FJsonObject>& Body)
         return FAIResponse::Error(400, FString::Printf(TEXT("Recipe not unlocked or unknown: %s"), *RecipeName));
     }
 
-    TArray<FItemAmount> Ingredients = UFGRecipe::GetIngredients(Recipe);
+    TArray<FItemAmount> Ingredients = UFGRecipe::GetIngredients(World, Recipe);
     for (FItemAmount& Ing : Ingredients)
     {
         Ing.Amount *= Count;
@@ -880,7 +881,7 @@ FAIResponse FAIWorldBridge::ExecuteBuild(const TSharedPtr<FJsonObject>& Body)
         return FAIResponse::Error(409, FString::Printf(TEXT("Buildable recipe not unlocked or unknown: %s"), *BuildableType));
     }
 
-    const TArray<FItemAmount> Cost = UFGRecipe::GetIngredients(Recipe);
+    const TArray<FItemAmount> Cost = UFGRecipe::GetIngredients(World, Recipe);
     FString Missing;
     if (!HasInventoryItems(Inventory, Cost, Missing))
     {
@@ -1266,7 +1267,7 @@ FAIResponse FAIWorldBridge::ExecuteMilestoneLaunch()
     }
 
     const FString Name = SchematicShortName(Active);
-    SchematicMgr->LaunchShip();
+    SchematicMgr->LaunchShip(GetPrimaryPioneer(World));
     return FAIResponse::Ok(FString::Printf(TEXT("Launched milestone: %s"), *Name));
 }
 

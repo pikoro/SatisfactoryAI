@@ -22,7 +22,7 @@
     {
       "Name": "SML",
       "Enabled": true,
-      "SemVersion": "^3.8.0"
+      "SemVersion": "^3.12.0"
     }
   ]
 }
