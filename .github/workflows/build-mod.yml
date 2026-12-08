@@ -6,26 +6,22 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      sml_ref:
-        description: "SatisfactoryModLoader git branch or tag matching your game version (e.g. master, v3.11.1)"
-        required: false
-        default: "master"
       target_platform:
-        description: "Build target: LinuxServer (Dedicated Server), Win64 (Client/Proton), or Both"
+        description: "Build target for self-hosted Linux UE runner"
         type: choice
         default: "LinuxServer"
         options:
           - LinuxServer
           - Win64
           - Both
-      build_mod:
-        description: "Run the Unreal Engine mod compilation job"
+      run_self_hosted_mod_build:
+        description: "Run mod compilation on a self-hosted Linux runner with UE-CSS installed"
         type: boolean
-        default: true
+        default: false
 
 jobs:
   validate:
-    name: Validate Python Agent & Mod Contract
+    name: Validate Python Agent, Scripts & Mod Contract
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -42,85 +38,29 @@ jobs:
       - name: Validate SatisfactoryAI.uplugin JSON
         run: python -m json.tool mod/SatisfactoryAI/SatisfactoryAI.uplugin > /dev/null
 
+      - name: Syntax-check Linux mod build script
+        run: bash -n scripts/build_mod_linux.sh
+
       - name: Run agent, simulator, and contract tests
         run: PYTHONPATH=. pytest -v
 
-  build-mod:
-    name: Build SatisfactoryAI Mod (${{ inputs.target_platform || 'LinuxServer' }})
+  build-mod-self-hosted:
+    name: Build SatisfactoryAI Mod (Self-Hosted Linux UE)
     needs: validate
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_mod }}
-    runs-on: windows-latest
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_self_hosted_mod_build }}
+    runs-on: [ self-hosted, linux ]
     timeout-minutes: 90
     steps:
-      - name: Checkout SatisfactoryAI
+      - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          path: repo
 
-      - name: Checkout SatisfactoryModLoader (Starter Project)
-        uses: actions/checkout@v4
-        with:
-          repository: satisfactorymodding/SatisfactoryModLoader
-          ref: ${{ inputs.sml_ref || 'master' }}
-          path: SML
-
-      - name: Setup Satisfactory Custom Unreal Engine
-        id: ue
-        uses: satisfactorymodding/satisfactory-modding-ue-action@master
-
-      - name: Copy SatisfactoryAI plugin into SML/Mods
-        shell: pwsh
+      - name: Build and package mod
         run: |
-          $dest = "SML/Mods/SatisfactoryAI"
-          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
-          Copy-Item -Recurse -Force "repo/mod/SatisfactoryAI" $dest
-          Get-ChildItem $dest
+          chmod +x scripts/build_mod_linux.sh
+          ./scripts/build_mod_linux.sh "${{ inputs.target_platform || 'LinuxServer' }}"
 
-      - name: Package SatisfactoryAI with RunUAT
-        shell: pwsh
-        run: |
-          $ueRoot = $env:UE_ROOT
-          if (-not $ueRoot) { $ueRoot = "C:\UnrealEngine-CSS" }
-          $runUat = Join-Path $ueRoot "Engine\Build\BatchFiles\RunUAT.bat"
-          $uproject = (Resolve-Path "SML\FactoryGame.uproject").Path
-          $target = "${{ inputs.target_platform || 'LinuxServer' }}"
-
-          function Invoke-ModPackage([string]$Platform, [switch]$Server) {
-            $outDir = (New-Item -ItemType Directory -Force -Path "out\$Platform\SatisfactoryAI").FullName
-            $args = @(
-              "BuildCookRun",
-              "-project=$uproject",
-              "-noP4",
-              "-build",
-              "-cook",
-              "-stage",
-              "-pak",
-              "-dlcname=SatisfactoryAI",
-              "-basedonreleaseversion=FactoryGame",
-              "-archivedirectory=$outDir"
-            )
-            if ($Server) {
-              $args += @("-server", "-noclient", "-serverplatform=Linux", "-serverconfig=Shipping")
-            } else {
-              $args += @("-platform=Win64", "-clientconfig=Shipping")
-            }
-            Write-Host "Packaging $Platform -> $outDir"
-            & $runUat @args
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-
-          if ($target -eq "LinuxServer" -or $target -eq "Both") {
-            Invoke-ModPackage -Platform "LinuxServer" -Server
-          }
-          if ($target -eq "Win64" -or $target -eq "Both") {
-            Invoke-ModPackage -Platform "Win64"
-          }
-
-      - name: Upload Mod Artifacts
+      - name: Upload Mod Artifact
         uses: actions/upload-artifact@v4
         with:
           name: SatisfactoryAI-${{ inputs.target_platform || 'LinuxServer' }}
-          path: |
-            out/**
-            SML/Mods/SatisfactoryAI/SatisfactoryAI.uplugin
-            SML/Mods/SatisfactoryAI/Binaries/**
+          path: out/**

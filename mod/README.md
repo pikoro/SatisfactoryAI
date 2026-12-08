@@ -8,7 +8,13 @@ It is marked `"AcceptsAnyRemoteVersion": true` (server-side only), so **human ob
 
 ## Mode 1: Linux Dedicated Server + Vanilla Observers (Recommended for Video)
 
-1. Build the **`LinuxServer`** target via GitHub Actions (**Build & Validate SatisfactoryAI → Run workflow → `target_platform: LinuxServer`**) or locally with Alpakit.
+1. Build the **`LinuxServer`** target locally using [`scripts/build_mod_linux.sh`](../scripts/build_mod_linux.sh):
+   ```bash
+   ./scripts/build_mod_linux.sh LinuxServer
+   # Override UE_DIR if your UnrealEngine-CSS fork is in a different path:
+   # UE_DIR="/path/to/UnrealEngine-CSS" ./scripts/build_mod_linux.sh LinuxServer
+   ```
+   *(Note: Satisfactory requires the Coffee Stain Studios fork of Unreal Engine matching `SatisfactoryModLoader/FactoryGame.uproject` plus Wwise integration; see `https://docs.ficsit.app/` if `RunUAT.sh` reports an engine version mismatch.)*
 2. Install **Satisfactory Mod Loader (SML)** on your Linux Dedicated Server (e.g. via `ficsit-cli` or Satisfactory Mod Manager server profile).
 3. Copy the packaged `SatisfactoryAI` folder into your server's mods directory:
    ```
