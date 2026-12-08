@@ -16,6 +16,7 @@
 #include "FGFactoryConnectionComponent.h"
 #include "FGInventoryComponent.h"
 #include "FGPlayerController.h"
+#include "FGPlayerState.h"
 #include "FGPowerCircuit.h"
 #include "FGPowerConnectionComponent.h"
 #include "FGPowerInfoComponent.h"
@@ -92,6 +93,29 @@ UWorld* FAIWorldBridge::GetGameWorld() const
 bool FAIWorldBridge::IsDedicatedServer(UWorld* World)
 {
     return World && World->GetNetMode() == NM_DedicatedServer;
+}
+
+void FAIWorldBridge::EnforcePassiveCreatureHostility(UWorld* World)
+{
+    if (!World)
+    {
+        return;
+    }
+    for (FConstPlayerControllerIterator It = World->GetPlayerControllerIterator(); It; ++It)
+    {
+        APlayerController* PC = It->Get();
+        if (!PC)
+        {
+            continue;
+        }
+        if (AFGPlayerState* FGPS = Cast<AFGPlayerState>(PC->PlayerState))
+        {
+            if (FGPS->GetPlayerHostilityMode() != EPlayerHostilityMode::PHM_Passive)
+            {
+                FGPS->SetPlayerHostilityMode(EPlayerHostilityMode::PHM_Passive);
+            }
+        }
+    }
 }
 
 AFGCharacterPlayer* FAIWorldBridge::GetPrimaryPioneer(UWorld* World) const
@@ -481,6 +505,7 @@ FAIResponse FAIWorldBridge::BuildWorldState()
     }
 
     const bool bDedicated = IsDedicatedServer(World);
+    EnforcePassiveCreatureHostility(World);
     UFGInventoryComponent* Inventory = GetAIInventory(World);
     const FVector AILoc = GetAIPosition(World);
 
@@ -491,6 +516,7 @@ FAIResponse FAIWorldBridge::BuildWorldState()
     TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
     Root->SetStringField(TEXT("mode"), TEXT("live_mod"));
     Root->SetStringField(TEXT("net_mode"), bDedicated ? TEXT("dedicated_server") : TEXT("standalone"));
+    Root->SetStringField(TEXT("creature_hostility"), TEXT("passive"));
     Root->SetNumberField(TEXT("game_time_seconds"), World->GetTimeSeconds());
 
     // 1. AI Pioneer / Virtual Agent State

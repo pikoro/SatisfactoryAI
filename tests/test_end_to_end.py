@@ -98,6 +98,7 @@ def test_automated_factory_chain_in_mock_server() -> None:
         assert collected["data"]["collected"].get("IronIngot", 0) >= 10
 
         state = client.get_state()
+        assert state["creature_hostility"] == "passive"
         assert not state["power"]["fuse_tripped"]
         assert state["power"]["consumption_mw"] == 9.0
     finally:
@@ -117,4 +118,8 @@ def test_cpp_mod_registers_all_agent_routes() -> None:
         if action == "reset":
             continue  # mock-only endpoint
         assert f'TEXT("{route}")' in cpp_src, f"Route {route} for action '{action}' missing in AIHttpServer.cpp"
+
+    bridge_path = Path(__file__).resolve().parents[1] / "mod/SatisfactoryAI/Source/SatisfactoryAI/Private/AIWorldBridge.cpp"
+    bridge_src = bridge_path.read_text(encoding="utf-8")
+    assert "EPlayerHostilityMode::PHM_Passive" in bridge_src
 

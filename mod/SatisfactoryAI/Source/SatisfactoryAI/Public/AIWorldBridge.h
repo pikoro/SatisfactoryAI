@@ -60,6 +60,7 @@ private:
 
     UWorld* GetGameWorld() const;
     static bool IsDedicatedServer(UWorld* World);
+    static void EnforcePassiveCreatureHostility(UWorld* World);
     AFGCharacterPlayer* GetPrimaryPioneer(UWorld* World) const;
 
     // Unified AI actor/inventory accessors (dedicated server vs. standalone)

@@ -21,6 +21,7 @@ It is marked `"AcceptsAnyRemoteVersion": true` (server-side only), so **human ob
    ```
 5. Connect with your normal (vanilla) Satisfactory client to observe and record with OBS + the overlay (`http://127.0.0.1:8091/overlay`).
    - On a dedicated server, the AI uses its own **virtual anchor & inventory**—human observers are never teleported and their cameras are never hijacked (unless a director-cam client explicitly opts in via `observer_name`).
+   - **Default Game Mode — Passive Creatures:** The mod automatically sets `EPlayerHostilityMode::PHM_Passive` on every connected `AFGPlayerState` so creatures will not attack the AI or observers. (Observers can also confirm **Options → Gameplay → Creature Hostility → Passive** in their client.)
 6. Launch the Python agent:
    ```bash
    export GEMINI_API_KEY="your-key-here"

@@ -390,6 +390,8 @@ class SatisfactorySimulator:
                     active_costs = dict(m["costs"])
             return {
                 "mode": "mock",
+                "net_mode": "standalone",
+                "creature_hostility": "passive",
                 "game_time_seconds": self.game_time_seconds,
                 "pioneer": {
                     "position": dict(self.pioneer_position),
