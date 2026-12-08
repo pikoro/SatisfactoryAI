@@ -7,7 +7,7 @@
   "Description": "Server-side HTTP JSON bridge exposing world state and build actions for an external AI agent. Supports vanilla observer clients on dedicated servers.",
   "Category": "Modding",
   "CreatedBy": "SatisfactoryAI",
-  "CanContainContent": true,
+  "CanContainContent": false,
   "IsBetaVersion": true,
   "Installed": false,
   "AcceptsAnyRemoteVersion": true,

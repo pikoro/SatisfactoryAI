@@ -19,7 +19,7 @@ namespace
         case 400: return EHttpServerResponseCodes::BadRequest;
         case 404: return EHttpServerResponseCodes::NotFound;
         case 409: return EHttpServerResponseCodes::Conflict;
-        case 501: return EHttpServerResponseCodes::NotImplemented;
+        case 501: return EHttpServerResponseCodes::NotSupported;
         case 503: return EHttpServerResponseCodes::ServiceUnavail;
         default:  return EHttpServerResponseCodes::ServerError;
         }
@@ -134,7 +134,7 @@ void FAIHttpServer::RegisterRoutes()
         EHttpServerRequestVerbs::VERB_GET,
         FHttpRequestHandler::CreateLambda([](const FHttpServerRequest&, const FHttpResultCallback& OnComplete)
         {
-            auto Resp = FHttpServerResponse::Create(TEXT("{\"ok\":true,\"mode\":\"live_mod\"}"), TEXT("application/json"));
+            auto Resp = FHttpServerResponse::Create(FString(TEXT("{\"ok\":true,\"mode\":\"live_mod\"}")), FString(TEXT("application/json")));
             Resp->Code = EHttpServerResponseCodes::Ok;
             OnComplete(MoveTemp(Resp));
             return true;

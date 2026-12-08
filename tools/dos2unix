@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+import pathlib, sys
+for arg in sys.argv[1:]:
+    if arg.startswith("-"):
+        continue
+    p = pathlib.Path(arg)
+    if p.is_file():
+        data = p.read_bytes()
+        p.write_bytes(data.replace(b"\r\n", b"\n"))

@@ -14,9 +14,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+export PATH="$REPO_ROOT/tools:$PATH"
 
 TARGET="${1:-LinuxServer}"
-UE_DIR="${UE_DIR:-/home/anderson/bin/Unreal Engine/5.8.0}"
+UE_DIR="${UE_DIR:-$HOME/bin/UnrealEngine-5.6.1-CSS}"
 SML_DIR="${SML_DIR:-$HOME/Projects/SatisfactoryModLoader}"
 SML_REF="${SML_REF:-master}"
 
@@ -56,10 +57,10 @@ ulimit -n 1048576 2>/dev/null || true
 EXTRA_ARGS=()
 case "$TARGET" in
   LinuxServer)
-    EXTRA_ARGS+=(-server -noclient -serverconfig=Shipping -serverplatform=Linux)
+    EXTRA_ARGS+=(-server -noclient -serverconfig=Shipping -serverplatform=Linux -Target=FactoryServer)
     ;;
   Win64)
-    EXTRA_ARGS+=(-clientconfig=Shipping -platform=Win64)
+    EXTRA_ARGS+=(-clientconfig=Shipping -platform=Win64 -Target=FactoryGameSteam)
     ;;
   Both)
     EXTRA_ARGS+=(-server -clientconfig=Shipping -serverconfig=Shipping -platform=Win64 -serverplatform=Linux)

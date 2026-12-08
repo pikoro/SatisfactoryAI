@@ -1082,14 +1082,16 @@ FAIResponse FAIWorldBridge::ExecuteConnectBelt(const TSharedPtr<FJsonObject>& Bo
 
     FHitResult StartHit;
     StartHit.Location = OutConn->GetComponentLocation();
-    StartHit.Component = OutConn;
+    StartHit.ImpactPoint = OutConn->GetComponentLocation();
+    StartHit.Component = From->FindComponentByClass<UPrimitiveComponent>();
     StartHit.HitObjectHandle = FActorInstanceHandle(From);
     BeltHolo->SetHologramLocationAndRotation(StartHit);
     BeltHolo->DoMultiStepPlacement(false);
 
     FHitResult EndHit;
     EndHit.Location = InConn->GetComponentLocation();
-    EndHit.Component = InConn;
+    EndHit.ImpactPoint = InConn->GetComponentLocation();
+    EndHit.Component = To->FindComponentByClass<UPrimitiveComponent>();
     EndHit.HitObjectHandle = FActorInstanceHandle(To);
     BeltHolo->SetHologramLocationAndRotation(EndHit);
 
@@ -1149,14 +1151,16 @@ FAIResponse FAIWorldBridge::ExecuteConnectWire(const TSharedPtr<FJsonObject>& Bo
 
     FHitResult StartHit;
     StartHit.Location = ConnA->GetComponentLocation();
-    StartHit.Component = ConnA;
+    StartHit.ImpactPoint = ConnA->GetComponentLocation();
+    StartHit.Component = From->FindComponentByClass<UPrimitiveComponent>();
     StartHit.HitObjectHandle = FActorInstanceHandle(From);
     WireHolo->SetHologramLocationAndRotation(StartHit);
     WireHolo->DoMultiStepPlacement(false);
 
     FHitResult EndHit;
     EndHit.Location = ConnB->GetComponentLocation();
-    EndHit.Component = ConnB;
+    EndHit.ImpactPoint = ConnB->GetComponentLocation();
+    EndHit.Component = To->FindComponentByClass<UPrimitiveComponent>();
     EndHit.HitObjectHandle = FActorInstanceHandle(To);
     WireHolo->SetHologramLocationAndRotation(EndHit);
 

@@ -9,3 +9,5 @@ build/
 *.egg-info/
 out/
 SML/
+tools/wwise-cli
+login.sh
