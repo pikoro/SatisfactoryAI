@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "satisfactory-ai"
+version = "0.1.0"
+description = "Autonomous AI player, benchmark harness, and OBS overlay for Satisfactory"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+obs = ["obsws-python>=1.7"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+sat-ai-agent = "agent.runner:main"
+sat-ai-mock = "mock_server.server:main"
+sat-ai-overlay = "recorder.overlay_server:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

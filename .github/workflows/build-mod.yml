@@ -1,0 +1,103 @@
+name: Build & Validate SatisfactoryAI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      sml_ref:
+        description: "SatisfactoryModLoader git branch or tag matching your game version (e.g. master, v3.11.1)"
+        required: false
+        default: "master"
+      build_mod:
+        description: "Run the Windows Unreal Engine mod compilation job (requires UE-CSS runner capacity)"
+        type: boolean
+        default: true
+
+jobs:
+  validate:
+    name: Validate Python Agent & Mod Contract
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: python -m pip install --upgrade pytest
+
+      - name: Validate SatisfactoryAI.uplugin JSON
+        run: python -m json.tool mod/SatisfactoryAI/SatisfactoryAI.uplugin > /dev/null
+
+      - name: Run agent, simulator, and contract tests
+        run: PYTHONPATH=. pytest -v
+
+  build-win64:
+    name: Build SatisfactoryAI Mod (Win64 Shipping)
+    needs: validate
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_mod }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout SatisfactoryAI
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Checkout SatisfactoryModLoader (Starter Project)
+        uses: actions/checkout@v4
+        with:
+          repository: satisfactorymodding/SatisfactoryModLoader
+          ref: ${{ inputs.sml_ref || 'master' }}
+          path: SML
+
+      - name: Setup Satisfactory Custom Unreal Engine
+        id: ue
+        uses: satisfactorymodding/satisfactory-modding-ue-action@master
+
+      - name: Copy SatisfactoryAI plugin into SML/Mods
+        shell: pwsh
+        run: |
+          $dest = "SML/Mods/SatisfactoryAI"
+          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+          Copy-Item -Recurse -Force "repo/mod/SatisfactoryAI" $dest
+          Get-ChildItem $dest
+
+      - name: Package SatisfactoryAI with RunUAT (Alpakit Win64)
+        shell: pwsh
+        run: |
+          $ueRoot = $env:UE_ROOT
+          if (-not $ueRoot) { $ueRoot = "C:\UnrealEngine-CSS" }
+          $runUat = Join-Path $ueRoot "Engine\Build\BatchFiles\RunUAT.bat"
+          $uproject = (Resolve-Path "SML\FactoryGame.uproject").Path
+          $outDir = (New-Item -ItemType Directory -Force -Path "out\SatisfactoryAI").FullName
+
+          Write-Host "Using RunUAT: $runUat"
+          & $runUat BuildCookRun `
+            -project="$uproject" `
+            -noP4 `
+            -platform=Win64 `
+            -clientconfig=Shipping `
+            -build `
+            -cook `
+            -stage `
+            -pak `
+            -dlcname=SatisfactoryAI `
+            -basedonreleaseversion=FactoryGame `
+            -archivedirectory="$outDir"
+
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Win64 Mod Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SatisfactoryAI-Win64
+          path: |
+            out/SatisfactoryAI/**
+            SML/Mods/SatisfactoryAI/SatisfactoryAI.uplugin
+            SML/Mods/SatisfactoryAI/Binaries/Win64/**
