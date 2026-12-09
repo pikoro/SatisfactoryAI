@@ -31,7 +31,9 @@
 #include "Hologram/FGBuildableHologram.h"
 #include "Hologram/FGConveyorBeltHologram.h"
 #include "Hologram/FGHologram.h"
+#include "Hologram/FGResourceExtractorHologram.h"
 #include "Hologram/FGWireHologram.h"
+#include "FGConstructDisqualifier.h"
 #include "Resources/FGItemDescriptor.h"
 #include "Resources/FGResourceNode.h"
 #include "Serialization/JsonSerializer.h"
@@ -891,18 +893,19 @@ FAIResponse FAIWorldBridge::ExecuteBuild(const TSharedPtr<FJsonObject>& Body)
     FVector Location = ReadVectorJson(Body->GetObjectField(TEXT("position")), GetAIPosition(World) + FVector(400, 0, 0));
     const float Yaw = Body->HasField(TEXT("yaw")) ? static_cast<float>(Body->GetNumberField(TEXT("yaw"))) : 0.0f;
 
+    AFGResourceNode* TargetNode = nullptr;
     if (Body->HasField(TEXT("node_id")) && !Body->GetStringField(TEXT("node_id")).IsEmpty())
     {
-        AFGResourceNode* Node = FindResourceNodeById(World, Body->GetStringField(TEXT("node_id")));
-        if (!Node)
+        TargetNode = FindResourceNodeById(World, Body->GetStringField(TEXT("node_id")));
+        if (!TargetNode)
         {
             return FAIResponse::Error(400, TEXT("Invalid node_id for extractor build"));
         }
-        if (Node->IsOccupied())
+        if (TargetNode->IsOccupied())
         {
             return FAIResponse::Error(409, TEXT("Resource node is already occupied"));
         }
-        Location = Node->GetActorLocation();
+        Location = TargetNode->GetActorLocation();
     }
 
     AFGHologram* Hologram = AFGHologram::SpawnHologramFromRecipe(Recipe, Owner, Location, Cast<APawn>(Owner));
@@ -912,11 +915,67 @@ FAIResponse FAIWorldBridge::ExecuteBuild(const TSharedPtr<FJsonObject>& Body)
     }
 
     FHitResult HitResult;
+    HitResult.bBlockingHit = true;
     HitResult.Location = Location;
     HitResult.ImpactPoint = Location;
     HitResult.ImpactNormal = FVector::UpVector;
-    Hologram->SetHologramLocationAndRotation(HitResult);
-    Hologram->SetActorLocationAndRotation(Location, FRotator(0.0f, Yaw, 0.0f));
+
+    if (TargetNode)
+    {
+        HitResult.HitObjectHandle = FActorInstanceHandle(TargetNode);
+        HitResult.Component = TargetNode->FindComponentByClass<UPrimitiveComponent>();
+    }
+    else
+    {
+        // Snap ground buildings onto terrain surface via vertical line trace
+        FHitResult GroundHit;
+        FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(AIBuildGroundTrace), false, Owner);
+        TraceParams.AddIgnoredActor(Hologram);
+        if (World->LineTraceSingleByChannel(
+                GroundHit,
+                Location + FVector(0.0, 0.0, 2000.0),
+                Location - FVector(0.0, 0.0, 2000.0),
+                ECC_Visibility,
+                TraceParams))
+        {
+            HitResult = GroundHit;
+            Location = GroundHit.ImpactPoint;
+        }
+    }
+
+    const bool bSnapped = Hologram->TrySnapToActor(HitResult);
+    if (!bSnapped)
+    {
+        Hologram->SetHologramLocationAndRotation(HitResult);
+        if (!TargetNode)
+        {
+            Hologram->SetActorLocationAndRotation(Location, FRotator(0.0f, Yaw, 0.0f));
+        }
+    }
+
+    if (TargetNode && Cast<AFGResourceExtractorHologram>(Hologram) && !bSnapped)
+    {
+        Hologram->Destroy();
+        return FAIResponse::Error(409, FString::Printf(TEXT("Extractor hologram failed to snap to resource node %s"), *TargetNode->GetName()));
+    }
+
+    Hologram->ValidatePlacementAndCost(Inventory);
+    if (!Hologram->CanConstruct())
+    {
+        TArray<TSubclassOf<UFGConstructDisqualifier>> Disqualifiers;
+        Hologram->GetConstructDisqualifiers(Disqualifiers);
+        TArray<FString> Reasons;
+        for (TSubclassOf<UFGConstructDisqualifier> D : Disqualifiers)
+        {
+            if (D)
+            {
+                Reasons.Add(D->GetName());
+            }
+        }
+        Hologram->Destroy();
+        const FString ReasonStr = Reasons.Num() > 0 ? FString::Join(Reasons, TEXT(", ")) : TEXT("Invalid placement");
+        return FAIResponse::Error(409, FString::Printf(TEXT("Cannot construct %s: %s"), *BuildableType, *ReasonStr));
+    }
 
     TArray<AActor*> ConstructedActors;
     FNetConstructionID NetId;
@@ -1089,11 +1148,18 @@ FAIResponse FAIWorldBridge::ExecuteConnectBelt(const TSharedPtr<FJsonObject>& Bo
     BeltHolo->DoMultiStepPlacement(false);
 
     FHitResult EndHit;
+    EndHit.bBlockingHit = true;
     EndHit.Location = InConn->GetComponentLocation();
     EndHit.ImpactPoint = InConn->GetComponentLocation();
     EndHit.Component = To->FindComponentByClass<UPrimitiveComponent>();
     EndHit.HitObjectHandle = FActorInstanceHandle(To);
     BeltHolo->SetHologramLocationAndRotation(EndHit);
+    BeltHolo->ValidatePlacementAndCost(GetAIInventory(World));
+    if (!BeltHolo->CanConstruct())
+    {
+        BeltHolo->Destroy();
+        return FAIResponse::Error(409, TEXT("Belt placement invalid (distance/angle/clearance)"));
+    }
 
     TArray<AActor*> Constructed;
     FNetConstructionID NetId;
@@ -1158,11 +1224,18 @@ FAIResponse FAIWorldBridge::ExecuteConnectWire(const TSharedPtr<FJsonObject>& Bo
     WireHolo->DoMultiStepPlacement(false);
 
     FHitResult EndHit;
+    EndHit.bBlockingHit = true;
     EndHit.Location = ConnB->GetComponentLocation();
     EndHit.ImpactPoint = ConnB->GetComponentLocation();
     EndHit.Component = To->FindComponentByClass<UPrimitiveComponent>();
     EndHit.HitObjectHandle = FActorInstanceHandle(To);
     WireHolo->SetHologramLocationAndRotation(EndHit);
+    WireHolo->ValidatePlacementAndCost(GetAIInventory(World));
+    if (!WireHolo->CanConstruct())
+    {
+        WireHolo->Destroy();
+        return FAIResponse::Error(409, TEXT("Wire placement invalid (distance/max connections)"));
+    }
 
     TArray<AActor*> Constructed;
     FNetConstructionID NetId;
