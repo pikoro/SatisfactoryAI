@@ -11,6 +11,7 @@
   "IsBetaVersion": true,
   "Installed": false,
   "AcceptsAnyRemoteVersion": true,
+  "RequiredOnRemote": false,
   "Modules": [
     {
       "Name": "SatisfactoryAI",
