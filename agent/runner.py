@@ -113,7 +113,7 @@ def main() -> None:
     parser.add_argument("--server-url", default="http://127.0.0.1:8090", help="Mod/mock server URL")
     parser.add_argument("--overlay-url", default="http://127.0.0.1:8091", help="OBS overlay server URL")
     parser.add_argument("--provider", default="scripted", choices=["scripted", "gemini"])
-    parser.add_argument("--model", default="gemini-2.5-flash")
+    parser.add_argument("--model", default="gemini-3.5-flash")
     parser.add_argument("--max-steps", type=int, default=80)
     parser.add_argument("--target-milestones", type=int, default=None)
     parser.add_argument("--step-delay", type=float, default=0.0, help="Delay between steps (seconds)")

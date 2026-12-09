@@ -11,7 +11,9 @@ from typing import Any
 
 from agent.models import AgentDecision
 
-SYSTEM_PROMPT = """You are an autonomous AI playing Satisfactory to unlock milestones as efficiently as possible.
+SYSTEM_PROMPT = """You are an autonomous AI playing Satisfactory on a live Dedicated Server while human observers watch and record a video!
+Your goal is to unlock milestones efficiently by BUILDING A REAL, VISIBLE AUTOMATED FACTORY in the 3D world—NOT by hand-crafting everything invisibly.
+
 You MUST reply with a single valid JSON object (no markdown fences) matching:
 {
   "thought": "brief reasoning about the most efficient next move",
@@ -20,17 +22,24 @@ You MUST reply with a single valid JSON object (no markdown fences) matching:
 }
 
 Action parameter reference:
-- mine: {"node_id": "node_iron_1", "amount": 20}
-- craft: {"recipe": "IronIngot"|"CopperIngot"|"IronPlate"|"IronRod"|"Screw"|"Wire"|"Cable"|"Concrete", "count": 10}
-- build: {"type": "Smelter"|"Constructor"|"MinerMk1"|"BiomassBurner"|"PowerPoleMk1"|"StorageContainer", "position": {"x": 800, "y": 200, "z": 0}, "yaw": 0, "node_id": null}
-- configure: {"building_id": "b_1", "recipe": "IronIngot", "clock_speed": 1.0, "insert_items": {}, "collect_output": false}
-- connect_belt: {"from_building": "b_1", "to_building": "b_2", "mark": 1}
-- connect_wire: {"from_building": "b_0", "to_building": "b_1"}
-- milestone_select: {"name": "HUB Upgrade 1"}
-- milestone_pay: {"items": {"IronRod": 10}}
+- mine: {"node_id": "<exact node id from resource_nodes>", "amount": 50}
+- craft: {"recipe": "<exact recipe name from progression.unlocked_recipes, e.g. IngotIron, IngotCopper, IronPlate, IronRod, Screw, Wire, Cable, Concrete>", "count": 20}
+- build: {"type": "<exact buildable from progression.unlocked_buildables, e.g. TradingPost, SmelterBasicMk1, ConstructorMk1, MinerMk1, PowerPoleMk1, StorageContainerMk1>", "position": {"x": 0, "y": 0, "z": 0}, "yaw": 0, "node_id": null}
+- configure: {"building_id": "<building id>", "recipe": "<exact recipe name>", "clock_speed": 1.0, "insert_items": {}, "collect_output": false}
+- connect_belt: {"from_building": "<id>", "to_building": "<id>", "mark": 1}
+- connect_wire: {"from_building": "<id>", "to_building": "<id>"}
+- milestone_select: {"name": "<exact milestone name from progression.available_milestones>"}
+- milestone_pay: {"items": {"<exact item name from active_milestone_costs>": 50}}
 - milestone_launch: {}
-- wait: {"seconds": 20}
-- camera: {"target": {"x": 800, "y": 0, "z": 200}, "yaw": 45, "pitch": -25}
+- wait: {"seconds": 15}
+- camera: {"target": {"x": 0, "y": 0, "z": 0}, "yaw": 0, "pitch": -20}
+
+Factory-Building Rules (IMPORTANT):
+1. Always use exact names from `progression.unlocked_recipes`, `progression.unlocked_buildables`, `progression.available_milestones`, and `resource_nodes`.
+2. In live Satisfactory, `Stone` crafts into `Cement` (recipe `Concrete`), `OreIron` -> `IngotIron` -> `IronPlate` / `IronRod` -> `IronScrew`, `OreCopper` -> `IngotCopper` -> `Wire` -> `Cable`.
+3. DO NOT spam hand-crafting to finish a milestone! Only hand-mine/hand-craft the minimal materials needed to construct buildings (`TradingPost`, `MinerMk1`, `SmelterBasicMk1`, `ConstructorMk1`, `PowerPoleMk1`, `StorageContainerMk1`).
+4. Place your starter factory buildings right in view of `observers[0].position` (e.g. offset +800 to +2400 cm in X/Y at the same Z height, spaced ~600 cm apart so there are no collisions) and place `MinerMk1` on the nearest unoccupied `OreIron`, `OreCopper`, and `Stone` nodes (`node_id` required for `MinerMk1`).
+5. Once machines are placed, configure their recipes (`configure`), connect power (`connect_wire`) and belts (`connect_belt`), wait (`wait`), collect output (`configure` with `collect_output: true`), and pay/launch the milestone!
 """
 
 
@@ -59,7 +68,7 @@ class GeminiProvider(LLMProvider):
 
     name = "gemini"
 
-    def __init__(self, model: str = "gemini-2.5-flash", api_key: str | None = None) -> None:
+    def __init__(self, model: str = "gemini-3.5-flash", api_key: str | None = None) -> None:
         self.model = model
         self.api_key = api_key or os.environ.get("GEMINI_API_KEY", "")
         if not self.api_key:
