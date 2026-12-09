@@ -58,6 +58,13 @@ def run_agent(
         state = client.get_state()
         decision = provider.decide(state, history)
         result = client.execute(decision.action, decision.params)
+        status = "OK" if result.get("ok") else "ERR"
+        msg = result.get("message") or result.get("error") or ""
+        print(
+            f"[step {step}/{max_steps}] {decision.action}({decision.params}) -> {status}: {msg}\n"
+            f"  thought: {decision.thought}",
+            flush=True,
+        )
         # In live_mod mode, POST /wait returns recommended_sleep_seconds so real-time production advances
         sleep_secs = (result.get("data") or {}).get("recommended_sleep_seconds")
         if sleep_secs and float(sleep_secs) > 0:

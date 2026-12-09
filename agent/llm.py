@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import time
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
@@ -74,6 +76,32 @@ class GeminiProvider(LLMProvider):
         if not self.api_key:
             raise ValueError("GEMINI_API_KEY environment variable is required for GeminiProvider")
 
+    def _compact_state(self, state: dict[str, Any]) -> dict[str, Any]:
+        compact = dict(state)
+        ref = (
+            (state.get("observers") or [{}])[0].get("position")
+            or state.get("pioneer", {}).get("position")
+            or {"x": 0.0, "y": 0.0, "z": 0.0}
+        )
+
+        def dist(pos: dict[str, Any]) -> float:
+            return math.dist(
+                (float(ref.get("x", 0)), float(ref.get("y", 0)), float(ref.get("z", 0))),
+                (float(pos.get("x", 0)), float(pos.get("y", 0)), float(pos.get("z", 0))),
+            )
+
+        nodes = list(state.get("resource_nodes", []))
+        # Prefer actual BP_ResourceNode* (miner-compatible) and sort by distance
+        nodes.sort(key=lambda n: (0 if str(n.get("id", "")).startswith("BP_ResourceNode") else 1, dist(n.get("position", {}))))
+        compact["resource_nodes"] = nodes[:15]
+
+        prog = dict(state.get("progression", {}))
+        completed = set(prog.get("completed_milestones", []))
+        avail = [m for m in prog.get("available_milestones", []) if m.get("name") not in completed]
+        prog["available_milestones"] = avail[:8]
+        compact["progression"] = prog
+        return compact
+
     def decide(self, state: dict[str, Any], history: list[dict[str, Any]]) -> AgentDecision:
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
@@ -82,7 +110,7 @@ class GeminiProvider(LLMProvider):
         recent = history[-6:]
         user_prompt = (
             "Current world state:\n"
-            f"{json.dumps(state)}\n\n"
+            f"{json.dumps(self._compact_state(state))}\n\n"
             "Recent actions:\n"
             f"{json.dumps(recent)}\n\n"
             "Choose the single best next action as JSON."
@@ -95,21 +123,35 @@ class GeminiProvider(LLMProvider):
                 "responseMimeType": "application/json",
             },
         }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30.0) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            err = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"Gemini API HTTP {exc.code}: {err}") from exc
 
-        text = payload["candidates"][0]["content"]["parts"][0]["text"]
-        return AgentDecision.from_dict(_extract_json(text))
+        last_err: Exception | None = None
+        for attempt in range(1, 5):
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=60.0) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                text = payload["candidates"][0]["content"]["parts"][0]["text"]
+                return AgentDecision.from_dict(_extract_json(text))
+            except urllib.error.HTTPError as exc:
+                err = exc.read().decode("utf-8", errors="replace")
+                last_err = RuntimeError(f"Gemini API HTTP {exc.code}: {err[:300]}")
+                print(f"[gemini] Attempt {attempt}/4 failed: {last_err}", flush=True)
+                if exc.code in (429, 500, 502, 503, 504):
+                    time.sleep(2.0 * attempt)
+                    continue
+                raise last_err from exc
+            except Exception as exc:
+                last_err = exc
+                print(f"[gemini] Attempt {attempt}/4 error: {exc}", flush=True)
+                time.sleep(2.0 * attempt)
+
+        assert last_err is not None
+        raise last_err
 
 
 class ScriptedBaselineProvider(LLMProvider):
