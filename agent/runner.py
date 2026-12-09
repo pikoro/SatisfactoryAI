@@ -47,6 +47,13 @@ def run_agent(
     logger = TelemetryLogger(run_dir=run_dir, provider=provider.name, model=model_label)
     history: list[dict[str, Any]] = []
 
+    # If starting a fresh world with human observers connected, center the AI anchor near the first observer
+    init_state = client.get_state()
+    if not init_state.get("buildings") and init_state.get("observers"):
+        obs_pos = init_state["observers"][0].get("position")
+        if obs_pos:
+            client.execute("camera", {"target": obs_pos})
+
     for step in range(1, max_steps + 1):
         state = client.get_state()
         decision = provider.decide(state, history)

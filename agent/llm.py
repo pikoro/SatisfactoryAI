@@ -38,7 +38,7 @@ Factory-Building Rules (IMPORTANT):
 1. Always use exact names from `progression.unlocked_recipes`, `progression.unlocked_buildables`, `progression.available_milestones`, and `resource_nodes`.
 2. In live Satisfactory, `Stone` crafts into `Cement` (recipe `Concrete`), `OreIron` -> `IngotIron` -> `IronPlate` / `IronRod` -> `IronScrew`, `OreCopper` -> `IngotCopper` -> `Wire` -> `Cable`.
 3. DO NOT spam hand-crafting to finish a milestone! Only hand-mine/hand-craft the minimal materials needed to construct buildings (`TradingPost`, `MinerMk1`, `SmelterBasicMk1`, `ConstructorMk1`, `PowerPoleMk1`, `StorageContainerMk1`).
-4. Place your starter factory buildings right in view of `observers[0].position` (e.g. offset +800 to +2400 cm in X/Y at the same Z height, spaced ~600 cm apart so there are no collisions) and place `MinerMk1` on the nearest unoccupied `OreIron`, `OreCopper`, and `Stone` nodes (`node_id` required for `MinerMk1`).
+4. Place your starter factory buildings right in view of `observers[0].position` (e.g. offset +800 to +2400 cm in X/Y at the same Z height, spaced ~600 cm apart so there are no collisions). Start by placing `SmelterBasicMk1` / `ConstructorMk1` / `StorageContainerMk1` right near `observers[0].position`, and place `MinerMk1` ONLY on `BP_ResourceNode*` IDs (never `BP_ResourceDeposit*`, which are small hand-mineable boulders!).
 5. Once machines are placed, configure their recipes (`configure`), connect power (`connect_wire`) and belts (`connect_belt`), wait (`wait`), collect output (`configure` with `collect_output: true`), and pay/launch the milestone!
 """
 
