@@ -927,15 +927,15 @@ FAIResponse FAIWorldBridge::ExecuteBuild(const TSharedPtr<FJsonObject>& Body)
     }
     else
     {
-        // Snap ground buildings onto terrain surface via vertical line trace
+        // Snap ground buildings onto terrain surface via wide WorldStatic vertical trace
         FHitResult GroundHit;
         FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(AIBuildGroundTrace), false, Owner);
         TraceParams.AddIgnoredActor(Hologram);
         if (World->LineTraceSingleByChannel(
                 GroundHit,
-                Location + FVector(0.0, 0.0, 2000.0),
-                Location - FVector(0.0, 0.0, 2000.0),
-                ECC_Visibility,
+                FVector(Location.X, Location.Y, Location.Z + 10000.0),
+                FVector(Location.X, Location.Y, Location.Z - 10000.0),
+                ECC_WorldStatic,
                 TraceParams))
         {
             HitResult = GroundHit;
@@ -943,6 +943,7 @@ FAIResponse FAIWorldBridge::ExecuteBuild(const TSharedPtr<FJsonObject>& Body)
         }
     }
 
+    Hologram->ResetConstructDisqualifiers();
     const bool bSnapped = Hologram->TrySnapToActor(HitResult);
     if (!bSnapped)
     {
@@ -959,6 +960,7 @@ FAIResponse FAIWorldBridge::ExecuteBuild(const TSharedPtr<FJsonObject>& Body)
         return FAIResponse::Error(409, FString::Printf(TEXT("Extractor hologram failed to snap to resource node %s"), *TargetNode->GetName()));
     }
 
+    // Validate placement; if only FGCDInitializing remains on a freshly spawned hologram, allow construction
     Hologram->ValidatePlacementAndCost(Inventory);
     if (!Hologram->CanConstruct())
     {
@@ -967,14 +969,17 @@ FAIResponse FAIWorldBridge::ExecuteBuild(const TSharedPtr<FJsonObject>& Body)
         TArray<FString> Reasons;
         for (TSubclassOf<UFGConstructDisqualifier> D : Disqualifiers)
         {
-            if (D)
+            if (D && !D->GetName().Contains(TEXT("FGCDInitializing")))
             {
                 Reasons.Add(D->GetName());
             }
         }
-        Hologram->Destroy();
-        const FString ReasonStr = Reasons.Num() > 0 ? FString::Join(Reasons, TEXT(", ")) : TEXT("Invalid placement");
-        return FAIResponse::Error(409, FString::Printf(TEXT("Cannot construct %s: %s"), *BuildableType, *ReasonStr));
+        if (Reasons.Num() > 0)
+        {
+            Hologram->Destroy();
+            const FString ReasonStr = FString::Join(Reasons, TEXT(", "));
+            return FAIResponse::Error(409, FString::Printf(TEXT("Cannot construct %s: %s"), *BuildableType, *ReasonStr));
+        }
     }
 
     TArray<AActor*> ConstructedActors;
