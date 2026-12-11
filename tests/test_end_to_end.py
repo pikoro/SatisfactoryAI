@@ -176,3 +176,45 @@ def test_local_lmstudio_provider_auto_model_and_think_tags() -> None:
         srv.shutdown()
         srv.server_close()
 
+
+def test_mcp_server_protocol_and_chat_tool() -> None:
+    from mcp_server.server import SatisfactoryMCPServer
+
+    game_srv, _ = create_server("127.0.0.1", 0)
+    _start_bg(game_srv)
+    try:
+        port = game_srv.server_address[1]
+        mcp = SatisfactoryMCPServer(server_url=f"http://127.0.0.1:{port}", overlay_url=None)
+
+        init_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        assert init_resp is not None
+        assert init_resp["result"]["serverInfo"]["name"] == "satisfactory-ai"
+
+        tools_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
+        assert {"get_world_state", "build", "mine", "craft", "chat", "milestone_select"}.issubset(tool_names)
+
+        chat_resp = mcp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "chat", "arguments": {"sender": "AI", "message": "Hello via MCP!"}},
+            }
+        )
+        assert not chat_resp["result"]["isError"]
+
+        state_resp = mcp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "get_world_state", "arguments": {}},
+            }
+        )
+        parsed = json.loads(state_resp["result"]["content"][0]["text"])
+        assert parsed["chat_messages"][-1]["text"] == "Hello via MCP!"
+    finally:
+        game_srv.shutdown()
+        game_srv.server_close()
+
