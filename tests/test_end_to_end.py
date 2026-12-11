@@ -123,3 +123,49 @@ def test_cpp_mod_registers_all_agent_routes() -> None:
     bridge_src = bridge_path.read_text(encoding="utf-8")
     assert "EPlayerHostilityMode::PHM_Passive" in bridge_src
 
+
+def test_local_lmstudio_provider_auto_model_and_think_tags() -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from agent.llm import build_provider
+
+    class FakeLMStudio(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/v1/models":
+                body = json.dumps({"data": [{"id": "qwen3-14b-instruct"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            req_body = json.loads(self.rfile.read(length).decode("utf-8"))
+            assert req_body["model"] == "qwen3-14b-instruct"
+            content = (
+                "<think>Let's select Base Building first.</think>\n"
+                '```json\n{"thought": "Select Base Building", "action": "milestone_select", "params": {"name": "Base Building"}}\n```'
+            )
+            resp = json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeLMStudio)
+    _start_bg(srv)
+    try:
+        port = srv.server_address[1]
+        provider = build_provider("lmstudio", "auto", base_url=f"http://127.0.0.1:{port}/v1")
+        assert getattr(provider, "model") == "qwen3-14b-instruct"
+        decision = provider.decide({"progression": {}, "resource_nodes": []}, [])
+        assert decision.action == "milestone_select"
+        assert decision.params == {"name": "Base Building"}
+    finally:
+        srv.shutdown()
+        srv.server_close()
+

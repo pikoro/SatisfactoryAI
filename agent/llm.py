@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -46,7 +47,8 @@ Factory-Building Rules (IMPORTANT):
 
 
 def _extract_json(text: str) -> dict[str, Any]:
-    cleaned = text.strip()
+    # Strip <think>...</think> reasoning blocks emitted by local reasoning models (DeepSeek-R1, Qwen3, etc.)
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     if cleaned.startswith("```"):
         lines = cleaned.splitlines()
         cleaned = "\n".join(line for line in lines if not line.strip().startswith("```")).strip()
@@ -55,6 +57,37 @@ def _extract_json(text: str) -> dict[str, Any]:
     if start != -1 and end != -1 and end > start:
         cleaned = cleaned[start : end + 1]
     return json.loads(cleaned)
+
+
+def _compact_world_state(state: dict[str, Any]) -> dict[str, Any]:
+    compact = dict(state)
+    ref = (
+        (state.get("observers") or [{}])[0].get("position")
+        or state.get("pioneer", {}).get("position")
+        or {"x": 0.0, "y": 0.0, "z": 0.0}
+    )
+
+    def dist(pos: dict[str, Any]) -> float:
+        return math.dist(
+            (float(ref.get("x", 0)), float(ref.get("y", 0)), float(ref.get("z", 0))),
+            (float(pos.get("x", 0)), float(pos.get("y", 0)), float(pos.get("z", 0))),
+        )
+
+    nodes = list(state.get("resource_nodes", []))
+    nodes.sort(
+        key=lambda n: (
+            0 if str(n.get("id", "")).startswith("BP_ResourceNode") else 1,
+            dist(n.get("position", {})),
+        )
+    )
+    compact["resource_nodes"] = nodes[:15]
+
+    prog = dict(state.get("progression", {}))
+    completed = set(prog.get("completed_milestones", []))
+    avail = [m for m in prog.get("available_milestones", []) if m.get("name") not in completed]
+    prog["available_milestones"] = avail[:8]
+    compact["progression"] = prog
+    return compact
 
 
 class LLMProvider(ABC):
@@ -76,32 +109,6 @@ class GeminiProvider(LLMProvider):
         if not self.api_key:
             raise ValueError("GEMINI_API_KEY environment variable is required for GeminiProvider")
 
-    def _compact_state(self, state: dict[str, Any]) -> dict[str, Any]:
-        compact = dict(state)
-        ref = (
-            (state.get("observers") or [{}])[0].get("position")
-            or state.get("pioneer", {}).get("position")
-            or {"x": 0.0, "y": 0.0, "z": 0.0}
-        )
-
-        def dist(pos: dict[str, Any]) -> float:
-            return math.dist(
-                (float(ref.get("x", 0)), float(ref.get("y", 0)), float(ref.get("z", 0))),
-                (float(pos.get("x", 0)), float(pos.get("y", 0)), float(pos.get("z", 0))),
-            )
-
-        nodes = list(state.get("resource_nodes", []))
-        # Prefer actual BP_ResourceNode* (miner-compatible) and sort by distance
-        nodes.sort(key=lambda n: (0 if str(n.get("id", "")).startswith("BP_ResourceNode") else 1, dist(n.get("position", {}))))
-        compact["resource_nodes"] = nodes[:15]
-
-        prog = dict(state.get("progression", {}))
-        completed = set(prog.get("completed_milestones", []))
-        avail = [m for m in prog.get("available_milestones", []) if m.get("name") not in completed]
-        prog["available_milestones"] = avail[:8]
-        compact["progression"] = prog
-        return compact
-
     def decide(self, state: dict[str, Any], history: list[dict[str, Any]]) -> AgentDecision:
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
@@ -110,7 +117,7 @@ class GeminiProvider(LLMProvider):
         recent = history[-6:]
         user_prompt = (
             "Current world state:\n"
-            f"{json.dumps(self._compact_state(state))}\n\n"
+            f"{json.dumps(_compact_world_state(state))}\n\n"
             "Recent actions:\n"
             f"{json.dumps(recent)}\n\n"
             "Choose the single best next action as JSON."
@@ -148,6 +155,87 @@ class GeminiProvider(LLMProvider):
             except Exception as exc:
                 last_err = exc
                 print(f"[gemini] Attempt {attempt}/4 error: {exc}", flush=True)
+                time.sleep(2.0 * attempt)
+
+        assert last_err is not None
+        raise last_err
+
+
+class LocalOpenAIProvider(LLMProvider):
+    """Talks to LM Studio, Ollama, llama.cpp, or any OpenAI-compatible local server."""
+
+    name = "local"
+
+    def __init__(
+        self,
+        model: str = "auto",
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> None:
+        self.base_url = (base_url or os.environ.get("LOCAL_LLM_URL") or "http://127.0.0.1:1234/v1").rstrip("/")
+        self.api_key = api_key or os.environ.get("LOCAL_LLM_API_KEY", "lm-studio")
+        self.model = self._resolve_model(model)
+
+    def _resolve_model(self, requested: str) -> str:
+        if requested and requested != "auto":
+            return requested
+        url = f"{self.base_url}/models"
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.api_key}"})
+        try:
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            models = data.get("data") or []
+            if models and models[0].get("id"):
+                chosen = str(models[0]["id"])
+                print(f"[local-llm] Auto-selected loaded model: {chosen}", flush=True)
+                return chosen
+        except Exception as exc:
+            print(f"[local-llm] Could not query {url} ({exc}); falling back to 'local-model'", flush=True)
+        return "local-model"
+
+    def decide(self, state: dict[str, Any], history: list[dict[str, Any]]) -> AgentDecision:
+        url = f"{self.base_url}/chat/completions"
+        recent = history[-6:]
+        user_prompt = (
+            "Current world state:\n"
+            f"{json.dumps(_compact_world_state(state))}\n\n"
+            "Recent actions:\n"
+            f"{json.dumps(recent)}\n\n"
+            "Reply with ONLY a valid JSON object matching the required schema."
+        )
+        body: dict[str, Any] = {
+            "model": self.model,
+            "temperature": 0.2,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+
+        last_err: Exception | None = None
+        for attempt in range(1, 5):
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.api_key}",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=120.0) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                text = payload["choices"][0]["message"]["content"]
+                return AgentDecision.from_dict(_extract_json(text))
+            except urllib.error.HTTPError as exc:
+                err = exc.read().decode("utf-8", errors="replace")
+                last_err = RuntimeError(f"Local LLM HTTP {exc.code}: {err[:300]}")
+                print(f"[local-llm] Attempt {attempt}/4 failed: {last_err}", flush=True)
+                time.sleep(2.0 * attempt)
+            except Exception as exc:
+                last_err = exc
+                print(f"[local-llm] Attempt {attempt}/4 error: {exc}", flush=True)
                 time.sleep(2.0 * attempt)
 
         assert last_err is not None
@@ -257,9 +345,18 @@ class ScriptedBaselineProvider(LLMProvider):
         return self._produce_step(state, first_item, first_need)
 
 
-def build_provider(provider_name: str, model: str) -> LLMProvider:
+def build_provider(
+    provider_name: str,
+    model: str,
+    base_url: str | None = None,
+) -> LLMProvider:
     if provider_name == "scripted":
         return ScriptedBaselineProvider()
     if provider_name == "gemini":
         return GeminiProvider(model=model)
-    raise ValueError(f"Unsupported provider '{provider_name}'. Use 'scripted' or 'gemini'.")
+    if provider_name in ("local", "lmstudio", "ollama"):
+        default_url = "http://127.0.0.1:11434/v1" if provider_name == "ollama" else "http://127.0.0.1:1234/v1"
+        return LocalOpenAIProvider(model=model, base_url=base_url or default_url)
+    raise ValueError(
+        f"Unsupported provider '{provider_name}'. Use 'scripted', 'gemini', 'local', 'lmstudio', or 'ollama'."
+    )

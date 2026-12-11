@@ -41,7 +41,13 @@ No game install or API key is required to test the full loop using the built-in 
 
    # Live Gemini API run
    export GEMINI_API_KEY="your-key-here"
-   python3 -m agent.runner --provider gemini --model gemini-2.5-flash --max-steps 100
+   python3 -m agent.runner --provider gemini --model gemini-3.5-flash --max-steps 100
+
+   # Local LLM via LM Studio (auto-detects loaded model on http://127.0.0.1:1234/v1)
+   python3 -m agent.runner --provider lmstudio --max-steps 150 --step-delay 1.0
+
+   # Local LLM via Ollama (defaults to http://127.0.0.1:11434/v1)
+   python3 -m agent.runner --provider ollama --model qwen3:14b --max-steps 150
    ```
 
 4. **Inspect run results:**

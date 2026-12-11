@@ -126,8 +126,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run the SatisfactoryAI autonomous agent")
     parser.add_argument("--server-url", default="http://127.0.0.1:8090", help="Mod/mock server URL")
     parser.add_argument("--overlay-url", default="http://127.0.0.1:8091", help="OBS overlay server URL")
-    parser.add_argument("--provider", default="scripted", choices=["scripted", "gemini"])
-    parser.add_argument("--model", default="gemini-3.5-flash")
+    parser.add_argument("--provider", default="scripted", choices=["scripted", "gemini", "local", "lmstudio", "ollama"])
+    parser.add_argument("--model", default=None, help="Model name (defaults to 'auto' for local/lmstudio, 'gemini-3.5-flash' for gemini)")
+    parser.add_argument("--llm-url", default=None, help="OpenAI-compatible base URL (default: http://127.0.0.1:1234/v1 for LM Studio)")
     parser.add_argument("--max-steps", type=int, default=80)
     parser.add_argument("--target-milestones", type=int, default=None)
     parser.add_argument("--step-delay", type=float, default=0.0, help="Delay between steps (seconds)")
@@ -139,7 +140,10 @@ def main() -> None:
     if args.reset:
         client.execute("reset")
 
-    provider = build_provider(args.provider, args.model)
+    default_model = "gemini-3.5-flash" if args.provider == "gemini" else "auto"
+    chosen_model = args.model or default_model
+    provider = build_provider(args.provider, chosen_model, base_url=args.llm_url)
+    resolved_model = getattr(provider, "model", chosen_model) if args.provider != "scripted" else "heuristic-v1"
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S") + f"_{args.provider}"
     run_dir = Path(args.runs_dir) / run_id
 
@@ -151,7 +155,7 @@ def main() -> None:
         target_milestones=args.target_milestones,
         step_delay=args.step_delay,
         overlay_url=args.overlay_url,
-        model_label=args.model if args.provider != "scripted" else "heuristic-v1",
+        model_label=resolved_model,
     )
     print(f"[runner] Done! Summary written to {run_dir / 'summary.json'}")
     print(json.dumps(summary, indent=2))
