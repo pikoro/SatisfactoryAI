@@ -52,6 +52,7 @@ public:
     FAIResponse ExecuteMilestoneLaunch();
     FAIResponse ExecuteWait(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteCamera(const TSharedPtr<FJsonObject>& Body);
+    FAIResponse ExecuteChat(const TSharedPtr<FJsonObject>& Body);
 
 private:
     // Dedicated-server AI anchor (isolated from human observers)

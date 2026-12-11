@@ -101,6 +101,13 @@ def test_automated_factory_chain_in_mock_server() -> None:
         assert state["creature_hostility"] == "passive"
         assert not state["power"]["fuse_tripped"]
         assert state["power"]["consumption_mw"] == 9.0
+
+        # Verify two-way chat endpoint
+        chat_resp = client.execute("chat", {"sender": "AI", "message": "Hello pioneers!"})
+        assert chat_resp["ok"]
+        chat_state = client.get_state()
+        assert chat_state["chat_messages"][-1]["sender"] == "AI"
+        assert chat_state["chat_messages"][-1]["text"] == "Hello pioneers!"
     finally:
         game_srv.shutdown()
         game_srv.server_close()

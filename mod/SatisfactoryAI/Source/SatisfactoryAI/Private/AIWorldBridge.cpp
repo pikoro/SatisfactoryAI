@@ -12,6 +12,7 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "FGCharacterPlayer.h"
+#include "FGChatManager.h"
 #include "FGCircuitConnectionComponent.h"
 #include "FGCircuitSubsystem.h"
 #include "FGCreatureSubsystem.h"
@@ -786,6 +787,25 @@ FAIResponse FAIWorldBridge::BuildWorldState()
     Root->SetArrayField(TEXT("buildings"), BuildingsArr);
     Root->SetArrayField(TEXT("belts"), BeltsArr);
     Root->SetArrayField(TEXT("wires"), WiresArr);
+
+    // 6. Recent in-game chat messages (last 15)
+    TArray<TSharedPtr<FJsonValue>> ChatArr;
+    if (AFGChatManager* ChatMgr = AFGChatManager::Get(World))
+    {
+        TArray<FChatMessageStruct> Received;
+        ChatMgr->GetReceivedChatMessages(Received);
+        const int32 StartIdx = FMath::Max(0, Received.Num() - 15);
+        for (int32 i = StartIdx; i < Received.Num(); ++i)
+        {
+            const FChatMessageStruct& M = Received[i];
+            TSharedPtr<FJsonObject> CObj = MakeShared<FJsonObject>();
+            CObj->SetStringField(TEXT("sender"), M.MessageSender.ToString());
+            CObj->SetStringField(TEXT("text"), M.MessageText.ToString());
+            CObj->SetNumberField(TEXT("timestamp"), M.ServerTimeStamp);
+            ChatArr.Add(MakeShared<FJsonValueObject>(CObj));
+        }
+    }
+    Root->SetArrayField(TEXT("chat_messages"), ChatArr);
     return { 200, SerializeJson(Root) };
 }
 
@@ -1413,4 +1433,36 @@ FAIResponse FAIWorldBridge::ExecuteCamera(const TSharedPtr<FJsonObject>& Body)
     Pioneer->SetActorLocation(Target + FVector(-400.0, 0.0, 300.0));
     PC->SetControlRotation(FRotator(Pitch, Yaw, 0.0f));
     return FAIResponse::Ok(TEXT("Updated spectator camera"));
+}
+
+// ============================================================================
+// POST /chat
+// ============================================================================
+FAIResponse FAIWorldBridge::ExecuteChat(const TSharedPtr<FJsonObject>& Body)
+{
+    UWorld* World = GetGameWorld();
+    AFGChatManager* ChatMgr = World ? AFGChatManager::Get(World) : nullptr;
+    if (!World || !ChatMgr)
+    {
+        return FAIResponse::Error(503, TEXT("ChatManager not ready"));
+    }
+
+    const FString Message = Body->HasField(TEXT("message")) ? Body->GetStringField(TEXT("message")) : TEXT("");
+    if (Message.IsEmpty())
+    {
+        return FAIResponse::Error(400, TEXT("Missing non-empty 'message' field"));
+    }
+
+    const FString Sender = (Body->HasField(TEXT("sender")) && !Body->GetStringField(TEXT("sender")).IsEmpty())
+        ? Body->GetStringField(TEXT("sender"))
+        : TEXT("AI");
+
+    FChatMessageStruct ChatMsg;
+    ChatMsg.MessageType = EFGChatMessageType::CMT_PlayerMessage;
+    ChatMsg.MessageSender = FText::FromString(Sender);
+    ChatMsg.MessageSenderColor = FLinearColor(0.98f, 0.58f, 0.28f, 1.0f);
+    ChatMsg.MessageText = FText::FromString(Message);
+
+    ChatMgr->BroadcastChatMessage(ChatMsg, nullptr);
+    return FAIResponse::Ok(FString::Printf(TEXT("Sent chat message as %s"), *Sender));
 }

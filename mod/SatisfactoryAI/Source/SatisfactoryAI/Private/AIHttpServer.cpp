@@ -172,4 +172,5 @@ void FAIHttpServer::RegisterRoutes()
     BindPostAction(TEXT("/milestone/launch"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>&) { return B.ExecuteMilestoneLaunch(); });
     BindPostAction(TEXT("/wait"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteWait(Body); });
     BindPostAction(TEXT("/camera"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteCamera(Body); });
+    BindPostAction(TEXT("/chat"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteChat(Body); });
 }

@@ -54,6 +54,11 @@ def run_agent(
         if obs_pos:
             client.execute("camera", {"target": obs_pos})
 
+    client.execute(
+        "chat",
+        {"sender": "AI", "message": f"Online ({provider.name}/{model_label})! Type in chat anytime to talk to me."},
+    )
+
     for step in range(1, max_steps + 1):
         state = client.get_state()
         decision = provider.decide(state, history)
@@ -104,6 +109,10 @@ def run_agent(
             print(
                 f"[milestone] Unlocked '{ms.name}' at step {ms.step_index} "
                 f"(in-game {ms.game_time_seconds:.1f}s, wall {ms.wall_time_seconds:.1f}s)"
+            )
+            client.execute(
+                "chat",
+                {"sender": "AI", "message": f"Unlocked milestone: {ms.name} (in-game {ms.game_time_seconds:.0f}s)!"},
             )
 
         completed_count = len(after_state["progression"]["completed_milestones"])

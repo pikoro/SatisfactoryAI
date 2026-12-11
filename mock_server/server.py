@@ -222,6 +222,7 @@ class SatisfactorySimulator:
             self.buildings: dict[str, Building] = {"b_0": hub}
             self.belts: list[dict[str, Any]] = []
             self.wires: list[dict[str, Any]] = []
+            self.chat_messages: list[dict[str, Any]] = []
             self.capacity_mw: float = 20.0
             self.consumption_mw: float = 0.0
             self.fuse_tripped: bool = False
@@ -416,6 +417,7 @@ class SatisfactorySimulator:
                 "buildings": [b.to_dict() for b in self.buildings.values()],
                 "belts": list(self.belts),
                 "wires": list(self.wires),
+                "chat_messages": list(self.chat_messages[-15:]),
             }
 
     def mine(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -670,6 +672,20 @@ class SatisfactorySimulator:
             self.camera_state.update(payload)
             return 200, {"ok": True, "message": "Camera updated", "data": dict(self.camera_state)}
 
+    def chat(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            message = str(payload.get("message", "")).strip()
+            if not message:
+                return 400, {"ok": False, "error": "Missing non-empty 'message' field"}
+            sender = str(payload.get("sender") or "AI")
+            entry = {
+                "sender": sender,
+                "text": message,
+                "timestamp": self.game_time_seconds,
+            }
+            self.chat_messages.append(entry)
+            return 200, {"ok": True, "message": f"Sent chat message as {sender}", "data": entry}
+
 
 def create_server(host: str = "127.0.0.1", port: int = 8090) -> tuple[ThreadingHTTPServer, SatisfactorySimulator]:
     sim = SatisfactorySimulator()
@@ -719,6 +735,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8090) -> tuple[ThreadingH
                 "/milestone/launch": lambda: sim.milestone_launch(),
                 "/wait": lambda: sim.wait(payload),
                 "/camera": lambda: sim.camera(payload),
+                "/chat": lambda: sim.chat(payload),
                 "/reset": lambda: (sim.reset(), (200, {"ok": True, "message": "World reset"}))[1],
             }
             fn = routes.get(self.path)

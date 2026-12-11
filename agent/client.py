@@ -20,6 +20,7 @@ ACTION_ROUTES: dict[str, str] = {
     "milestone_launch": "/milestone/launch",
     "wait": "/wait",
     "camera": "/camera",
+    "chat": "/chat",
     "reset": "/reset",
 }
 

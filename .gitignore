@@ -11,3 +11,5 @@ out/
 SML/
 tools/wwise-cli
 login.sh
+start.sh
+.env
