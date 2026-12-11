@@ -1973,12 +1973,11 @@ FAIResponse FAIWorldBridge::ExecuteDismantle(const TSharedPtr<FJsonObject>& Body
     for (const FString& Id : TargetIds)
     {
         AFGBuildable* Building = FindBuildingById(World, Id);
-        if (!Building)
-        {
-            FailedArr.Add(MakeShared<FJsonValueString>(Id));
-            continue;
-        }
-        if (!Building->GetClass()->ImplementsInterface(UFGDismantleInterface::StaticClass()))
+        if (!IsValid(Building) ||
+            Building->GetIsLightweightTemporary() ||
+            Building->ManagedByLightweightBuildableSubsystem() ||
+            !Building->GetClass()->ImplementsInterface(UFGDismantleInterface::StaticClass()) ||
+            !IFGDismantleInterface::Execute_CanDismantle(Building))
         {
             FailedArr.Add(MakeShared<FJsonValueString>(Id));
             continue;
