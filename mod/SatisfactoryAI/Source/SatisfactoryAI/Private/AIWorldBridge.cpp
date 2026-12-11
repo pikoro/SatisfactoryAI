@@ -2175,11 +2175,26 @@ FAIResponse FAIWorldBridge::ExecuteResetFuse()
         return FAIResponse::Error(503, TEXT("World not ready"));
     }
 
-    int32 ResetCount = 0;
+    TArray<UFGPowerCircuit*> TrippedCircuits;
     for (TObjectIterator<UFGPowerCircuit> It; It; ++It)
     {
         UFGPowerCircuit* Circuit = *It;
-        if (Circuit && Circuit->GetWorld() == World && Circuit->IsFuseTriggered())
+        if (IsValid(Circuit) &&
+            !Circuit->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject) &&
+            Circuit->GetWorld() == World &&
+            Circuit->GetCircuitID() != INDEX_NONE &&
+            Circuit->GetCircuitGroupID() != INDEX_NONE &&
+            Circuit->GetComponents().Num() > 0 &&
+            Circuit->IsFuseTriggered())
+        {
+            TrippedCircuits.Add(Circuit);
+        }
+    }
+
+    int32 ResetCount = 0;
+    for (UFGPowerCircuit* Circuit : TrippedCircuits)
+    {
+        if (IsValid(Circuit) && Circuit->GetComponents().Num() > 0 && Circuit->IsFuseTriggered())
         {
             Circuit->ResetFuse(nullptr);
             ++ResetCount;
