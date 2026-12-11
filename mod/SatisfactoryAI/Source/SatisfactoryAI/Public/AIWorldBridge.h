@@ -56,6 +56,9 @@ public:
     FAIResponse ExecuteMilestoneLaunch();
     FAIResponse ExecuteElevatorPay(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteElevatorLaunch();
+    FAIResponse ExecuteDropPodOpen(const TSharedPtr<FJsonObject>& Body);
+    FAIResponse ExecuteMapMarker(const TSharedPtr<FJsonObject>& Body);
+    FAIResponse ExecuteMapReveal(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteMove(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteWait(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteCamera(const TSharedPtr<FJsonObject>& Body);

@@ -176,6 +176,9 @@ void FAIHttpServer::RegisterRoutes()
     BindPostAction(TEXT("/milestone/launch"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>&) { return B.ExecuteMilestoneLaunch(); });
     BindPostAction(TEXT("/elevator/pay"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteElevatorPay(Body); });
     BindPostAction(TEXT("/elevator/launch"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>&) { return B.ExecuteElevatorLaunch(); });
+    BindPostAction(TEXT("/drop_pod/open"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteDropPodOpen(Body); });
+    BindPostAction(TEXT("/map/marker"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteMapMarker(Body); });
+    BindPostAction(TEXT("/map/reveal"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteMapReveal(Body); });
     BindPostAction(TEXT("/move"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteMove(Body); });
     BindPostAction(TEXT("/wait"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteWait(Body); });
     BindPostAction(TEXT("/camera"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteCamera(Body); });

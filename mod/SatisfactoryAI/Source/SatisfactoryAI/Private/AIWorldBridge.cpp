@@ -19,11 +19,14 @@
 #include "FGCircuitSubsystem.h"
 #include "FGCreatureSubsystem.h"
 #include "FGDismantleInterface.h"
+#include "FGDropPod.h"
 #include "FGFactoryConnectionComponent.h"
 #include "FGFoliageRemovalSubsystem.h"
 #include "FGFoliageResourceUserData.h"
 #include "FGGamePhaseManager.h"
 #include "FGInventoryComponent.h"
+#include "FGMapManager.h"
+#include "FGMapMarker.h"
 #include "FGPipeConnectionComponent.h"
 #include "FGPlayerController.h"
 #include "FGPlayerState.h"
@@ -340,6 +343,80 @@ FVector FAIWorldBridge::GetAIPosition(UWorld* World)
     return FVector::ZeroVector;
 }
 
+static void RevealFogOfWarCircle(UWorld* World, const FVector& WorldPos, float RadiusCm)
+{
+    if (!World)
+    {
+        return;
+    }
+    AFGMapManager* MapMgr = AFGMapManager::Get(World);
+    if (!MapMgr)
+    {
+        return;
+    }
+    const TArray<uint8>& Raw = MapMgr->GetFogOfWarRawData();
+    const int32 TotalBytes = Raw.Num();
+    if (TotalBytes < 16)
+    {
+        return;
+    }
+    // Fog of war raw data is RGBA (4 bytes/pixel) or 1 byte/pixel; detect resolution safely
+    int32 BytesPerPixel = 4;
+    int32 Res = FMath::RoundToInt(FMath::Sqrt(static_cast<float>(TotalBytes / 4)));
+    if (Res * Res * 4 != TotalBytes)
+    {
+        BytesPerPixel = 1;
+        Res = FMath::RoundToInt(FMath::Sqrt(static_cast<float>(TotalBytes)));
+        if (Res * Res != TotalBytes)
+        {
+            return;
+        }
+    }
+
+    // Standard MASSAGE-2(A-B)b world bounds in cm
+    constexpr float MinX = -324600.0f;
+    constexpr float MaxX =  425300.0f;
+    constexpr float MinY = -375000.0f;
+    constexpr float MaxY =  375000.0f;
+    const float U = FMath::Clamp((static_cast<float>(WorldPos.X) - MinX) / (MaxX - MinX), 0.0f, 1.0f);
+    const float V = FMath::Clamp((static_cast<float>(WorldPos.Y) - MinY) / (MaxY - MinY), 0.0f, 1.0f);
+    const float CenterPx = U * static_cast<float>(Res);
+    const float CenterPy = V * static_cast<float>(Res);
+    const float RadPx = FMath::Max(2.0f, (RadiusCm / (MaxX - MinX)) * static_cast<float>(Res));
+    const float RadSq = RadPx * RadPx;
+
+    TArray<uint8> Copy = Raw;
+    bool bChanged = false;
+    const int32 X0 = FMath::Max(0, FMath::FloorToInt(CenterPx - RadPx));
+    const int32 X1 = FMath::Min(Res - 1, FMath::CeilToInt(CenterPx + RadPx));
+    const int32 Y0 = FMath::Max(0, FMath::FloorToInt(CenterPy - RadPx));
+    const int32 Y1 = FMath::Min(Res - 1, FMath::CeilToInt(CenterPy + RadPx));
+    for (int32 py = Y0; py <= Y1; ++py)
+    {
+        const float dy = static_cast<float>(py) - CenterPy;
+        for (int32 px = X0; px <= X1; ++px)
+        {
+            const float dx = static_cast<float>(px) - CenterPx;
+            if (dx * dx + dy * dy <= RadSq)
+            {
+                const int32 Idx = (py * Res + px) * BytesPerPixel;
+                for (int32 ch = 0; ch < BytesPerPixel; ++ch)
+                {
+                    if (Copy[Idx + ch] != 0xFF)
+                    {
+                        Copy[Idx + ch] = 0xFF;
+                        bChanged = true;
+                    }
+                }
+            }
+        }
+    }
+    if (bChanged)
+    {
+        MapMgr->UpdateFogOfWarRawData(Copy);
+    }
+}
+
 void FAIWorldBridge::SetAIPosition(UWorld* World, const FVector& NewLocation, const FVector* LookAtTarget)
 {
     if (!World)
@@ -361,6 +438,7 @@ void FAIWorldBridge::SetAIPosition(UWorld* World, const FVector& NewLocation, co
             }
         }
         Owner->SetActorLocationAndRotation(Snapped, Rot, false, nullptr, ETeleportType::TeleportPhysics);
+        RevealFogOfWarCircle(World, Snapped, 28000.0f);
     }
 }
 
@@ -945,6 +1023,44 @@ FAIResponse FAIWorldBridge::BuildWorldState()
         Root->SetObjectField(TEXT("space_elevator"), ElevObj);
     }
 
+    // 5c. Crash Sites / Drop Pods (Hard Drives)
+    TArray<TSharedPtr<FJsonValue>> PodArr;
+    for (TActorIterator<AFGDropPod> It(World); It; ++It)
+    {
+        AFGDropPod* Pod = *It;
+        if (!IsValid(Pod))
+        {
+            continue;
+        }
+        TSharedPtr<FJsonObject> PObj = MakeShared<FJsonObject>();
+        PObj->SetStringField(TEXT("id"), Pod->GetName());
+        PObj->SetObjectField(TEXT("position"), MakeVectorJson(Pod->GetActorLocation()));
+        PObj->SetBoolField(TEXT("has_been_opened"), Pod->HasBeenOpened());
+        PObj->SetBoolField(TEXT("has_been_looted"), Pod->HasBeenLooted());
+        const FFGDropPodUnlockCost Cost = Pod->GetUnlockCost();
+        FString CostTypeStr = TEXT("none");
+        if (Cost.CostType == EFGDropPodUnlockCostType::Item)
+        {
+            CostTypeStr = TEXT("item");
+            PObj->SetStringField(TEXT("repair_item"), ItemShortName(Cost.ItemCost.ItemClass));
+            PObj->SetNumberField(TEXT("repair_amount"), Cost.ItemCost.Amount);
+        }
+        else if (Cost.CostType == EFGDropPodUnlockCostType::Power)
+        {
+            CostTypeStr = TEXT("power");
+            PObj->SetNumberField(TEXT("power_required_mw"), Cost.PowerConsumption);
+        }
+        PObj->SetStringField(TEXT("cost_type"), CostTypeStr);
+        bool bPodHasPower = false;
+        if (UFGPowerInfoComponent* PInfo = Pod->GetPowerInfo())
+        {
+            bPodHasPower = PInfo->HasPower();
+        }
+        PObj->SetBoolField(TEXT("has_power"), bPodHasPower);
+        PodArr.Add(MakeShared<FJsonValueObject>(PObj));
+    }
+    Root->SetArrayField(TEXT("drop_pods"), PodArr);
+
     // 6. Recent in-game chat messages (last 15)
     TArray<TSharedPtr<FJsonValue>> ChatArr;
     if (AFGChatManager* ChatMgr = AFGChatManager::Get(World))
@@ -1380,8 +1496,21 @@ FAIResponse FAIWorldBridge::ExecuteConnectBelt(const TSharedPtr<FJsonObject>& Bo
         return FAIResponse::Error(503, TEXT("World or AI owner not ready"));
     }
 
-    AFGBuildable* From = FindBuildingById(World, Body->GetStringField(TEXT("from_building")));
-    AFGBuildable* To = FindBuildingById(World, Body->GetStringField(TEXT("to_building")));
+    const FString FromId = Body->GetStringField(TEXT("from_building"));
+    const FString ToId = Body->GetStringField(TEXT("to_building"));
+    AActor* From = FindBuildingById(World, FromId);
+    AActor* To = FindBuildingById(World, ToId);
+    if (!From || !To)
+    {
+        for (TActorIterator<AFGDropPod> It(World); It; ++It)
+        {
+            if (IsValid(*It))
+            {
+                if (!From && It->GetName().Equals(FromId, ESearchCase::IgnoreCase)) From = *It;
+                if (!To && It->GetName().Equals(ToId, ESearchCase::IgnoreCase)) To = *It;
+            }
+        }
+    }
     if (!From || !To || From == To)
     {
         return FAIResponse::Error(400, TEXT("Invalid from_building or to_building"));
@@ -1511,8 +1640,21 @@ FAIResponse FAIWorldBridge::ExecuteConnectWire(const TSharedPtr<FJsonObject>& Bo
         return FAIResponse::Error(503, TEXT("World or AI owner not ready"));
     }
 
-    AFGBuildable* From = FindBuildingById(World, Body->GetStringField(TEXT("from_building")));
-    AFGBuildable* To = FindBuildingById(World, Body->GetStringField(TEXT("to_building")));
+    const FString FromId = Body->GetStringField(TEXT("from_building"));
+    const FString ToId = Body->GetStringField(TEXT("to_building"));
+    AActor* From = FindBuildingById(World, FromId);
+    AActor* To = FindBuildingById(World, ToId);
+    if (!From || !To)
+    {
+        for (TActorIterator<AFGDropPod> It(World); It; ++It)
+        {
+            if (IsValid(*It))
+            {
+                if (!From && It->GetName().Equals(FromId, ESearchCase::IgnoreCase)) From = *It;
+                if (!To && It->GetName().Equals(ToId, ESearchCase::IgnoreCase)) To = *It;
+            }
+        }
+    }
     if (!From || !To || From == To)
     {
         return FAIResponse::Error(400, TEXT("Invalid from_building or to_building"));
@@ -2034,8 +2176,21 @@ FAIResponse FAIWorldBridge::ExecuteConnectPipe(const TSharedPtr<FJsonObject>& Bo
         return FAIResponse::Error(503, TEXT("World or AI owner not ready"));
     }
 
-    AFGBuildable* From = FindBuildingById(World, Body->GetStringField(TEXT("from_building")));
-    AFGBuildable* To = FindBuildingById(World, Body->GetStringField(TEXT("to_building")));
+    const FString FromId = Body->GetStringField(TEXT("from_building"));
+    const FString ToId = Body->GetStringField(TEXT("to_building"));
+    AActor* From = FindBuildingById(World, FromId);
+    AActor* To = FindBuildingById(World, ToId);
+    if (!From || !To)
+    {
+        for (TActorIterator<AFGDropPod> It(World); It; ++It)
+        {
+            if (IsValid(*It))
+            {
+                if (!From && It->GetName().Equals(FromId, ESearchCase::IgnoreCase)) From = *It;
+                if (!To && It->GetName().Equals(ToId, ESearchCase::IgnoreCase)) To = *It;
+            }
+        }
+    }
     if (!From || !To || From == To)
     {
         return FAIResponse::Error(400, TEXT("Invalid from_building or to_building"));
@@ -2315,4 +2470,187 @@ FAIResponse FAIWorldBridge::ExecuteMove(const TSharedPtr<FJsonObject>& Body)
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetObjectField(TEXT("position"), MakeVectorJson(GetAIPosition(World)));
     return FAIResponse::Ok(TEXT("Moved AI pioneer"), Data);
+}
+
+FAIResponse FAIWorldBridge::ExecuteDropPodOpen(const TSharedPtr<FJsonObject>& Body)
+{
+    UWorld* World = GetGameWorld();
+    AActor* Owner = GetAIOwnerActor(World);
+    UFGInventoryComponent* AIInv = GetAIInventory(World);
+    if (!World || !Owner || !AIInv)
+    {
+        return FAIResponse::Error(503, TEXT("World, AI owner, or inventory not ready"));
+    }
+
+    const FString PodId = Body->HasField(TEXT("drop_pod_id")) ? Body->GetStringField(TEXT("drop_pod_id")) : TEXT("");
+    AFGDropPod* TargetPod = nullptr;
+    float BestDist = 6000.0f;
+    const FVector CurPos = GetAIPosition(World);
+    for (TActorIterator<AFGDropPod> It(World); It; ++It)
+    {
+        AFGDropPod* Pod = *It;
+        if (!IsValid(Pod))
+        {
+            continue;
+        }
+        if (!PodId.IsEmpty())
+        {
+            if (Pod->GetName().Equals(PodId, ESearchCase::IgnoreCase))
+            {
+                TargetPod = Pod;
+                break;
+            }
+        }
+        else if (!Pod->HasBeenLooted())
+        {
+            const float Dist = FVector::Dist(Pod->GetActorLocation(), CurPos);
+            if (Dist < BestDist)
+            {
+                BestDist = Dist;
+                TargetPod = Pod;
+            }
+        }
+    }
+
+    if (!TargetPod)
+    {
+        return FAIResponse::Error(404, TEXT("Drop pod not found"));
+    }
+
+    SetAIPosition(World, TargetPod->GetActorLocation() + FVector(250.0f, 0.0f, 0.0f));
+    AFGCharacterPlayer* Pioneer = Cast<AFGCharacterPlayer>(Owner);
+    if (!Pioneer)
+    {
+        return FAIResponse::Error(500, TEXT("AI owner is not AFGCharacterPlayer"));
+    }
+
+    if (!TargetPod->HasBeenOpened())
+    {
+        if (!TargetPod->OpenDropPod(Pioneer))
+        {
+            const FFGDropPodUnlockCost Cost = TargetPod->GetUnlockCost();
+            if (Cost.CostType == EFGDropPodUnlockCostType::Item)
+            {
+                return FAIResponse::Error(409, FString::Printf(TEXT("Cannot open drop pod: requires %dx %s"),
+                    Cost.ItemCost.Amount, *ItemShortName(Cost.ItemCost.ItemClass)));
+            }
+            if (Cost.CostType == EFGDropPodUnlockCostType::Power)
+            {
+                return FAIResponse::Error(409, FString::Printf(TEXT("Cannot open drop pod: requires %.0f MW power connected"),
+                    Cost.PowerConsumption));
+            }
+            return FAIResponse::Error(409, TEXT("Cannot open drop pod (requirements not met)"));
+        }
+    }
+
+    // Loot Hard Drive / reward from the drop pod's loot inventory into AI inventory
+    TSharedPtr<FJsonObject> LootedObj = MakeShared<FJsonObject>();
+    int32 TotalLooted = 0;
+    if (UFGInventoryComponent* LootInv = TargetPod->GetLootInventory())
+    {
+        const int32 NumSlots = LootInv->GetSizeLinear();
+        for (int32 SlotIdx = 0; SlotIdx < NumSlots; ++SlotIdx)
+        {
+            FInventoryStack Stack;
+            if (LootInv->GetStackFromIndex(SlotIdx, Stack) && Stack.HasItems() && Stack.Item.GetItemClass())
+            {
+                const int32 Added = AIInv->AddStack(Stack, true);
+                if (Added > 0)
+                {
+                    LootInv->RemoveFromIndex(SlotIdx, Added);
+                    const FString ItemName = ItemShortName(Stack.Item.GetItemClass());
+                    LootedObj->SetNumberField(ItemName, Added);
+                    TotalLooted += Added;
+                }
+            }
+        }
+    }
+
+    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetStringField(TEXT("drop_pod_id"), TargetPod->GetName());
+    Data->SetBoolField(TEXT("opened"), TargetPod->HasBeenOpened());
+    Data->SetBoolField(TEXT("looted_all"), TargetPod->HasBeenLooted());
+    Data->SetObjectField(TEXT("looted"), LootedObj);
+    return FAIResponse::Ok(FString::Printf(TEXT("Opened drop pod %s (looted %d item(s))"), *TargetPod->GetName(), TotalLooted), Data);
+}
+
+FAIResponse FAIWorldBridge::ExecuteMapMarker(const TSharedPtr<FJsonObject>& Body)
+{
+    UWorld* World = GetGameWorld();
+    if (!World)
+    {
+        return FAIResponse::Error(503, TEXT("World not ready"));
+    }
+    AFGMapManager* MapMgr = AFGMapManager::Get(World);
+    if (!MapMgr)
+    {
+        return FAIResponse::Error(503, TEXT("MapManager not ready"));
+    }
+    if (!MapMgr->CanAddNewMapMarker())
+    {
+        return FAIResponse::Error(409, TEXT("Maximum map markers reached"));
+    }
+
+    FMapMarker Marker;
+    Marker.MarkerGUID = FGuid::NewGuid();
+    Marker.Location = ReadVectorJson(Body->GetObjectField(TEXT("position")), GetAIPosition(World));
+    Marker.Name = Body->HasField(TEXT("name")) ? Body->GetStringField(TEXT("name")) : TEXT("AI Facility");
+    Marker.CategoryName = Body->HasField(TEXT("category")) ? Body->GetStringField(TEXT("category")) : TEXT("AI Facilities");
+    Marker.MapMarkerType = ERepresentationType::RT_MapMarker;
+    Marker.IconID = Body->HasField(TEXT("icon_id")) ? static_cast<int32>(Body->GetNumberField(TEXT("icon_id"))) : 0;
+    Marker.Color = FLinearColor(0.95f, 0.55f, 0.10f, 1.0f);
+    if (Body->HasField(TEXT("color")))
+    {
+        const TSharedPtr<FJsonObject> CObj = Body->GetObjectField(TEXT("color"));
+        if (CObj.IsValid())
+        {
+            Marker.Color = FLinearColor(
+                CObj->HasField(TEXT("r")) ? static_cast<float>(CObj->GetNumberField(TEXT("r"))) : 0.95f,
+                CObj->HasField(TEXT("g")) ? static_cast<float>(CObj->GetNumberField(TEXT("g"))) : 0.55f,
+                CObj->HasField(TEXT("b")) ? static_cast<float>(CObj->GetNumberField(TEXT("b"))) : 0.10f,
+                1.0f);
+        }
+    }
+    Marker.Scale = 1.0f;
+    Marker.CompassViewDistance = ECompassViewDistance::CVD_Far;
+
+    MapMgr->Authority_UpdateMapMarker(Marker);
+
+    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetStringField(TEXT("guid"), Marker.MarkerGUID.ToString());
+    Data->SetStringField(TEXT("name"), Marker.Name);
+    Data->SetObjectField(TEXT("position"), MakeVectorJson(FVector(Marker.Location)));
+    return FAIResponse::Ok(FString::Printf(TEXT("Added map marker '%s'"), *Marker.Name), Data);
+}
+
+FAIResponse FAIWorldBridge::ExecuteMapReveal(const TSharedPtr<FJsonObject>& Body)
+{
+    UWorld* World = GetGameWorld();
+    if (!World)
+    {
+        return FAIResponse::Error(503, TEXT("World not ready"));
+    }
+    AFGMapManager* MapMgr = AFGMapManager::Get(World);
+    if (!MapMgr)
+    {
+        return FAIResponse::Error(503, TEXT("MapManager not ready"));
+    }
+
+    const bool bRevealAll = Body->HasField(TEXT("all")) && Body->GetBoolField(TEXT("all"));
+    if (bRevealAll)
+    {
+        MapMgr->ReplaceFogOfWarData(0xFF);
+        return FAIResponse::Ok(TEXT("Revealed entire map fog of war"));
+    }
+
+    const FVector Target = Body->HasField(TEXT("position"))
+        ? ReadVectorJson(Body->GetObjectField(TEXT("position")), GetAIPosition(World))
+        : GetAIPosition(World);
+    const float Radius = Body->HasField(TEXT("radius")) ? static_cast<float>(Body->GetNumberField(TEXT("radius"))) : 30000.0f;
+    RevealFogOfWarCircle(World, Target, Radius);
+
+    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetObjectField(TEXT("position"), MakeVectorJson(Target));
+    Data->SetNumberField(TEXT("radius"), Radius);
+    return FAIResponse::Ok(TEXT("Revealed map fog of war region"), Data);
 }
