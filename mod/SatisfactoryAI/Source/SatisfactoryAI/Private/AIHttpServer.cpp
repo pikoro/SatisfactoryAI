@@ -162,14 +162,21 @@ void FAIHttpServer::RegisterRoutes()
     ));
 
     BindPostAction(TEXT("/mine"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteMine(Body); });
+    BindPostAction(TEXT("/gather"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteGather(Body); });
     BindPostAction(TEXT("/craft"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteCraft(Body); });
     BindPostAction(TEXT("/build"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteBuild(Body); });
+    BindPostAction(TEXT("/dismantle"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteDismantle(Body); });
     BindPostAction(TEXT("/configure"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteConfigure(Body); });
     BindPostAction(TEXT("/connect/belt"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteConnectBelt(Body); });
+    BindPostAction(TEXT("/connect/pipe"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteConnectPipe(Body); });
     BindPostAction(TEXT("/connect/wire"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteConnectWire(Body); });
+    BindPostAction(TEXT("/power/reset_fuse"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>&) { return B.ExecuteResetFuse(); });
     BindPostAction(TEXT("/milestone/select"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteMilestoneSelect(Body); });
     BindPostAction(TEXT("/milestone/pay"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteMilestonePay(Body); });
     BindPostAction(TEXT("/milestone/launch"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>&) { return B.ExecuteMilestoneLaunch(); });
+    BindPostAction(TEXT("/elevator/pay"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteElevatorPay(Body); });
+    BindPostAction(TEXT("/elevator/launch"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>&) { return B.ExecuteElevatorLaunch(); });
+    BindPostAction(TEXT("/move"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteMove(Body); });
     BindPostAction(TEXT("/wait"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteWait(Body); });
     BindPostAction(TEXT("/camera"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteCamera(Body); });
     BindPostAction(TEXT("/chat"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteChat(Body); });

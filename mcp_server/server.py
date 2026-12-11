@@ -51,8 +51,31 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "gather",
+        "description": (
+            "Harvest nearby foliage (Leaves, Wood, berries/nuts) and clear hand-mineable resource deposit "
+            "boulders around a position (or the AI pioneer's current position)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "position": {
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": "number"},
+                        "y": {"type": "number"},
+                        "z": {"type": "number"},
+                    },
+                },
+                "radius": {"type": "number", "description": "Search radius in cm (100-5000)", "default": 1500.0},
+                "max_count": {"type": "integer", "description": "Max foliage instances to harvest (1-100)", "default": 25},
+                "clear_deposits": {"type": "boolean", "description": "Also clear resource deposit boulders in radius", "default": True},
+            },
+        },
+    },
+    {
         "name": "craft",
-        "description": "Craft an unlocked recipe (e.g. IngotIron, IngotCopper, IronPlate, IronRod, Wire, Cable, Concrete, PortableMiner).",
+        "description": "Craft an unlocked recipe (e.g. IngotIron, IngotCopper, IronPlate, IronRod, Wire, Cable, Concrete, PortableMiner, Biomass_Leaves, Biomass_Wood).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -66,8 +89,9 @@ TOOLS: list[dict[str, Any]] = [
         "name": "build",
         "description": (
             "Place a physical building in the 3D world (e.g. SmelterBasicMk1, ConstructorMk1, MinerMk1, "
-            "PowerPoleMk1, StorageContainerMk1, TradingPost). Automatically snaps ground buildings to terrain "
-            "and MinerMk1 to a BP_ResourceNode*."
+            "PowerPoleMk1, StorageContainerMk1, TradingPost, Foundation_8x4_01, Wall_8x4_01, Ramp_8x4_01, "
+            "GeneratorBiomass_Automated). Set world_grid=true to snap to Satisfactory's 800cm/100cm world grid, "
+            "or snap_to_ground=false to preserve exact Z for multi-story/elevated construction."
         ),
         "inputSchema": {
             "type": "object",
@@ -83,19 +107,44 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "yaw": {"type": "number", "default": 0.0},
                 "node_id": {"type": "string", "description": "Required BP_ResourceNode* ID when building MinerMk1"},
+                "snap_to_ground": {"type": "boolean", "default": True},
+                "world_grid": {"type": "boolean", "default": False},
             },
             "required": ["type"],
         },
     },
     {
+        "name": "dismantle",
+        "description": "Dismantle one or more placed buildings, belts, wires, pipes, or foundations and refund their materials into AI inventory.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "building_id": {"type": "string", "description": "Single building/belt/wire ID to dismantle"},
+                "building_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of building/belt/wire IDs to dismantle in one batch",
+                },
+            },
+        },
+    },
+    {
         "name": "configure",
-        "description": "Configure a placed building's recipe, clock speed, or collect its output buffer into AI inventory.",
+        "description": (
+            "Configure a placed building's recipe, clock speed, standby pause state, insert items "
+            "(e.g. fuel into Biomass Burners or items into Storage/Machines), or collect its output buffer into AI inventory."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "building_id": {"type": "string"},
                 "recipe": {"type": "string"},
                 "clock_speed": {"type": "number"},
+                "standby": {"type": "boolean"},
+                "insert_items": {
+                    "type": "object",
+                    "description": "Map of item name -> quantity to transfer from AI inventory into this building",
+                },
                 "collect_output": {"type": "boolean", "default": False},
             },
             "required": ["building_id"],
@@ -104,6 +153,19 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "connect_belt",
         "description": "Connect a conveyor belt from one building's free output port to another building's free input port.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "from_building": {"type": "string"},
+                "to_building": {"type": "string"},
+                "mark": {"type": "integer", "default": 1},
+            },
+            "required": ["from_building", "to_building"],
+        },
+    },
+    {
+        "name": "connect_pipe",
+        "description": "Connect a fluid pipeline (Mk1 or Mk2) from one building's producer/any pipe port to another building's consumer/any pipe port.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -125,6 +187,11 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["from_building", "to_building"],
         },
+    },
+    {
+        "name": "reset_fuse",
+        "description": "Reset all tripped power grid fuses.",
+        "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "milestone_select",
@@ -153,6 +220,45 @@ TOOLS: list[dict[str, Any]] = [
         "name": "milestone_launch",
         "description": "Launch the HUB pod to complete the active milestone once all costs are paid.",
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "elevator_pay",
+        "description": "Deposit Project Assembly parts from AI inventory into the current Space Elevator phase.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "object",
+                    "description": "Map of exact item name -> quantity",
+                }
+            },
+            "required": ["items"],
+        },
+    },
+    {
+        "name": "elevator_launch",
+        "description": "Launch the Space Elevator to advance to the next game phase once all phase costs are paid.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "move",
+        "description": "Move the visible AI pioneer character to a target world position (snapped to ground).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "position": {
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": "number"},
+                        "y": {"type": "number"},
+                        "z": {"type": "number"},
+                    },
+                    "required": ["x", "y", "z"],
+                },
+                "yaw": {"type": "number"},
+            },
+            "required": ["position"],
+        },
     },
     {
         "name": "chat",

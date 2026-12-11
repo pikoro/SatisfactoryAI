@@ -42,26 +42,34 @@ public:
 
     // Action endpoints
     FAIResponse ExecuteMine(const TSharedPtr<FJsonObject>& Body);
+    FAIResponse ExecuteGather(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteCraft(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteBuild(const TSharedPtr<FJsonObject>& Body);
+    FAIResponse ExecuteDismantle(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteConfigure(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteConnectBelt(const TSharedPtr<FJsonObject>& Body);
+    FAIResponse ExecuteConnectPipe(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteConnectWire(const TSharedPtr<FJsonObject>& Body);
+    FAIResponse ExecuteResetFuse();
     FAIResponse ExecuteMilestoneSelect(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteMilestonePay(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteMilestoneLaunch();
+    FAIResponse ExecuteElevatorPay(const TSharedPtr<FJsonObject>& Body);
+    FAIResponse ExecuteElevatorLaunch();
+    FAIResponse ExecuteMove(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteWait(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteCamera(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteChat(const TSharedPtr<FJsonObject>& Body);
 
 private:
-    // Dedicated-server AI anchor (isolated from human observers)
+    // Dedicated-server AI pioneer / anchor (replicated visible character)
     TWeakObjectPtr<AActor> AIAgentActor;
     TWeakObjectPtr<UFGInventoryComponent> AIInventory;
 
     UWorld* GetGameWorld() const;
     static bool IsDedicatedServer(UWorld* World);
     static void EnforcePassiveCreatureHostility(UWorld* World);
+    bool IsAIAgentActor(const AActor* Actor) const;
     AFGCharacterPlayer* GetPrimaryPioneer(UWorld* World) const;
 
     // Unified AI actor/inventory accessors (dedicated server vs. standalone)
@@ -69,7 +77,8 @@ private:
     AActor* GetAIOwnerActor(UWorld* World);
     UFGInventoryComponent* GetAIInventory(UWorld* World);
     FVector GetAIPosition(UWorld* World);
-    void SetAIPosition(UWorld* World, const FVector& NewLocation);
+    void SetAIPosition(UWorld* World, const FVector& NewLocation, const FVector* LookAtTarget = nullptr);
+    static FVector SnapToGround(UWorld* World, const FVector& Location, const AActor* IgnoreActor = nullptr, float ZOffset = 95.0f);
 
     // Friendly name helpers
     static FString NormalizeClassName(const UClass* Class);

@@ -8,7 +8,9 @@
 #include "Buildables/FGBuildableResourceExtractor.h"
 #include "Buildables/FGBuildableStorage.h"
 #include "Buildables/FGBuildableWire.h"
+#include "Components/HierarchicalInstancedStaticMeshComponent.h"
 #include "Engine/Engine.h"
+#include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "FGCharacterPlayer.h"
@@ -16,8 +18,13 @@
 #include "FGCircuitConnectionComponent.h"
 #include "FGCircuitSubsystem.h"
 #include "FGCreatureSubsystem.h"
+#include "FGDismantleInterface.h"
 #include "FGFactoryConnectionComponent.h"
+#include "FGFoliageRemovalSubsystem.h"
+#include "FGFoliageResourceUserData.h"
+#include "FGGamePhaseManager.h"
 #include "FGInventoryComponent.h"
+#include "FGPipeConnectionComponent.h"
 #include "FGPlayerController.h"
 #include "FGPlayerState.h"
 #include "FGPowerCircuit.h"
@@ -27,15 +34,19 @@
 #include "FGRecipeManager.h"
 #include "FGSchematic.h"
 #include "FGSchematicManager.h"
+#include "GameFramework/GameModeBase.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/PlayerState.h"
 #include "Hologram/FGBuildableHologram.h"
 #include "Hologram/FGConveyorBeltHologram.h"
 #include "Hologram/FGHologram.h"
+#include "Hologram/FGPipelineHologram.h"
 #include "Hologram/FGResourceExtractorHologram.h"
 #include "Hologram/FGWireHologram.h"
 #include "FGConstructDisqualifier.h"
+#include "Resources/FGBuildingDescriptor.h"
 #include "Resources/FGItemDescriptor.h"
+#include "Resources/FGResourceDeposit.h"
 #include "Resources/FGResourceNode.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
@@ -123,6 +134,39 @@ void FAIWorldBridge::EnforcePassiveCreatureHostility(UWorld* World)
     }
 }
 
+bool FAIWorldBridge::IsAIAgentActor(const AActor* Actor) const
+{
+    if (!Actor)
+    {
+        return false;
+    }
+    if (AIAgentActor.IsValid() && Actor == AIAgentActor.Get())
+    {
+        return true;
+    }
+    return Actor->Tags.Contains(FName(TEXT("SatisfactoryAI_Pioneer")));
+}
+
+FVector FAIWorldBridge::SnapToGround(UWorld* World, const FVector& Location, const AActor* IgnoreActor, float ZOffset)
+{
+    if (!World)
+    {
+        return Location;
+    }
+    FHitResult GroundHit;
+    FCollisionQueryParams Params(SCENE_QUERY_STAT(AIPioneerGroundTrace), false, IgnoreActor);
+    if (World->LineTraceSingleByChannel(
+            GroundHit,
+            FVector(Location.X, Location.Y, Location.Z + 10000.0),
+            FVector(Location.X, Location.Y, Location.Z - 10000.0),
+            ECC_WorldStatic,
+            Params))
+    {
+        return GroundHit.ImpactPoint + FVector(0.0, 0.0, ZOffset);
+    }
+    return Location;
+}
+
 AFGCharacterPlayer* FAIWorldBridge::GetPrimaryPioneer(UWorld* World) const
 {
     if (!World)
@@ -133,12 +177,18 @@ AFGCharacterPlayer* FAIWorldBridge::GetPrimaryPioneer(UWorld* World) const
     {
         if (AFGCharacterPlayer* Pioneer = Cast<AFGCharacterPlayer>(PC->GetPawn()))
         {
-            return Pioneer;
+            if (!IsAIAgentActor(Pioneer))
+            {
+                return Pioneer;
+            }
         }
     }
     for (TActorIterator<AFGCharacterPlayer> It(World); It; ++It)
     {
-        return *It;
+        if (!IsAIAgentActor(*It))
+        {
+            return *It;
+        }
     }
     return nullptr;
 }
@@ -154,20 +204,75 @@ AActor* FAIWorldBridge::EnsureAIAgentActor(UWorld* World)
         return AIAgentActor.Get();
     }
 
-    FActorSpawnParameters Params;
-    Params.Name = TEXT("SatisfactoryAI_AgentAnchor");
-    Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-
-    // Anchor at HUB or world origin so resource node radius starts near the base
+    // Pick initial spawn location near the HUB, or near the first human observer, or world origin
     FVector SpawnLoc = FVector::ZeroVector;
+    bool bFoundSpawn = false;
     for (TActorIterator<AFGBuildable> It(World); It; ++It)
     {
-        if (NormalizeClassName(It->GetClass()).Contains(TEXT("Hub")))
+        if (NormalizeClassName(It->GetClass()).Contains(TEXT("TradingPost")) ||
+            NormalizeClassName(It->GetClass()).Contains(TEXT("Hub")))
         {
-            SpawnLoc = It->GetActorLocation();
+            SpawnLoc = It->GetActorLocation() + FVector(350.0, 0.0, 0.0);
+            bFoundSpawn = true;
             break;
         }
     }
+    if (!bFoundSpawn)
+    {
+        if (AFGCharacterPlayer* Human = GetPrimaryPioneer(World))
+        {
+            SpawnLoc = Human->GetActorLocation() + FVector(350.0, 0.0, 0.0);
+            bFoundSpawn = true;
+        }
+    }
+    SpawnLoc = SnapToGround(World, SpawnLoc, nullptr, 110.0f);
+
+    // Spawn a visible, replicated AFGCharacterPlayer pioneer pawn so human players see the AI in-world
+    UClass* PawnClass = AFGCharacterPlayer::StaticClass();
+    if (AGameModeBase* GM = World->GetAuthGameMode())
+    {
+        if (GM->DefaultPawnClass && GM->DefaultPawnClass->IsChildOf(AFGCharacterPlayer::StaticClass()))
+        {
+            PawnClass = GM->DefaultPawnClass.Get();
+        }
+    }
+
+    FActorSpawnParameters PawnParams;
+    PawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AdjustIfPossibleButAlwaysSpawn;
+
+    AFGCharacterPlayer* VisiblePioneer = Cast<AFGCharacterPlayer>(
+        World->SpawnActor<APawn>(PawnClass, SpawnLoc, FRotator::ZeroRotator, PawnParams));
+
+    if (VisiblePioneer)
+    {
+        VisiblePioneer->Tags.AddUnique(FName(TEXT("SatisfactoryAI_Pioneer")));
+        VisiblePioneer->SetReplicates(true);
+        VisiblePioneer->SetReplicateMovement(true);
+        VisiblePioneer->bAlwaysRelevant = true;
+        VisiblePioneer->SetActorLocation(SpawnLoc, false, nullptr, ETeleportType::TeleportPhysics);
+
+        UFGInventoryComponent* Inv = VisiblePioneer->GetInventory();
+        if (!Inv)
+        {
+            Inv = NewObject<UFGInventoryComponent>(VisiblePioneer, TEXT("AIInventory"));
+            Inv->RegisterComponent();
+        }
+        if (Inv->GetSizeLinear() < 64)
+        {
+            Inv->Resize(64);
+        }
+
+        AIAgentActor = VisiblePioneer;
+        AIInventory = Inv;
+        UE_LOG(LogTemp, Log, TEXT("[SatisfactoryAI] Spawned visible replicated AI pioneer (%s) at %s"),
+            *PawnClass->GetName(), *SpawnLoc.ToString());
+        return VisiblePioneer;
+    }
+
+    // Fallback to virtual anchor actor if pioneer pawn spawn failed
+    FActorSpawnParameters Params;
+    Params.Name = TEXT("SatisfactoryAI_AgentAnchor");
+    Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 
     AActor* Anchor = World->SpawnActor<AActor>(AActor::StaticClass(), SpawnLoc, FRotator::ZeroRotator, Params);
     if (!Anchor)
@@ -186,7 +291,7 @@ AActor* FAIWorldBridge::EnsureAIAgentActor(UWorld* World)
 
     AIAgentActor = Anchor;
     AIInventory = Inv;
-    UE_LOG(LogTemp, Log, TEXT("[SatisfactoryAI] Spawned dedicated-server AI anchor & inventory at %s"), *SpawnLoc.ToString());
+    UE_LOG(LogTemp, Warning, TEXT("[SatisfactoryAI] Fallback: spawned invisible AI anchor at %s"), *SpawnLoc.ToString());
     return Anchor;
 }
 
@@ -235,16 +340,27 @@ FVector FAIWorldBridge::GetAIPosition(UWorld* World)
     return FVector::ZeroVector;
 }
 
-void FAIWorldBridge::SetAIPosition(UWorld* World, const FVector& NewLocation)
+void FAIWorldBridge::SetAIPosition(UWorld* World, const FVector& NewLocation, const FVector* LookAtTarget)
 {
     if (!World)
     {
         return;
     }
-    // On dedicated servers, only move the AI anchor actor so human observers are never teleported
+    // On dedicated servers, only move the AI pioneer actor so human observers are never teleported
     if (AActor* Owner = GetAIOwnerActor(World))
     {
-        Owner->SetActorLocation(NewLocation);
+        const FVector Snapped = SnapToGround(World, NewLocation, Owner, 95.0f);
+        FRotator Rot = Owner->GetActorRotation();
+        if (LookAtTarget)
+        {
+            FVector Dir = (*LookAtTarget) - Snapped;
+            Dir.Z = 0.0;
+            if (!Dir.IsNearlyZero())
+            {
+                Rot = FRotator(0.0f, Dir.Rotation().Yaw, 0.0f);
+            }
+        }
+        Owner->SetActorLocationAndRotation(Snapped, Rot, false, nullptr, ETeleportType::TeleportPhysics);
     }
 }
 
@@ -528,6 +644,7 @@ FAIResponse FAIWorldBridge::BuildWorldState()
     TSharedPtr<FJsonObject> PioneerObj = MakeShared<FJsonObject>();
     PioneerObj->SetObjectField(TEXT("position"), MakeVectorJson(AILoc));
     PioneerObj->SetObjectField(TEXT("inventory"), SerializeInventory(Inventory));
+    PioneerObj->SetBoolField(TEXT("visible_character"), Cast<AFGCharacterPlayer>(GetAIOwnerActor(World)) != nullptr);
     Root->SetObjectField(TEXT("pioneer"), PioneerObj);
 
     // 1b. Connected Human Observers (read-only metadata)
@@ -621,7 +738,20 @@ FAIResponse FAIWorldBridge::BuildWorldState()
             }
             const FString RName = RecipeShortName(R);
             RecipesArr.Add(MakeShared<FJsonValueString>(RName));
-            if (R->GetName().StartsWith(TEXT("Recipe_Build_")) || RName.Contains(TEXT("Mk")))
+            bool bIsBuildable = R->GetName().StartsWith(TEXT("Recipe_Build_")) || RName.Contains(TEXT("Mk"));
+            if (!bIsBuildable)
+            {
+                const TArray<FItemAmount> Products = UFGRecipe::GetProducts(R);
+                for (const FItemAmount& P : Products)
+                {
+                    if (P.ItemClass && P.ItemClass->IsChildOf(UFGBuildingDescriptor::StaticClass()))
+                    {
+                        bIsBuildable = true;
+                        break;
+                    }
+                }
+            }
+            if (bIsBuildable)
             {
                 BuildablesArr.Add(MakeShared<FJsonValueString>(RName));
             }
@@ -741,14 +871,22 @@ FAIResponse FAIWorldBridge::BuildWorldState()
         {
             BObj->SetNumberField(TEXT("clock_speed"), Factory->GetCurrentPotential());
             BObj->SetBoolField(TEXT("powered"), Factory->HasPower());
+            BObj->SetBoolField(TEXT("standby"), Factory->IsProductionPaused());
         }
         else
         {
             BObj->SetNumberField(TEXT("clock_speed"), 1.0);
             BObj->SetBoolField(TEXT("powered"), false);
+            BObj->SetBoolField(TEXT("standby"), false);
         }
 
-        if (AFGBuildableManufacturer* Manuf = Cast<AFGBuildableManufacturer>(B))
+        if (AFGBuildableGeneratorFuel* FuelGen = Cast<AFGBuildableGeneratorFuel>(B))
+        {
+            BObj->SetField(TEXT("recipe"), MakeShared<FJsonValueNull>());
+            BObj->SetObjectField(TEXT("input_buffer"), SerializeInventory(FuelGen->GetFuelInventory()));
+            BObj->SetObjectField(TEXT("output_buffer"), MakeShared<FJsonObject>());
+        }
+        else if (AFGBuildableManufacturer* Manuf = Cast<AFGBuildableManufacturer>(B))
         {
             TSubclassOf<UFGRecipe> CurRec = Manuf->GetCurrentRecipe();
             if (CurRec)
@@ -787,6 +925,25 @@ FAIResponse FAIWorldBridge::BuildWorldState()
     Root->SetArrayField(TEXT("buildings"), BuildingsArr);
     Root->SetArrayField(TEXT("belts"), BeltsArr);
     Root->SetArrayField(TEXT("wires"), WiresArr);
+
+    // 5b. Space Elevator / Game Phase progression
+    if (AFGGamePhaseManager* PhaseMgr = AFGGamePhaseManager::Get(World))
+    {
+        TSharedPtr<FJsonObject> ElevObj = MakeShared<FJsonObject>();
+        ElevObj->SetNumberField(TEXT("current_phase_index"), PhaseMgr->GetGamePhaseIndexFromGamePhase(PhaseMgr->GetCurrentGamePhase()));
+        ElevObj->SetBoolField(TEXT("ready_to_launch"), PhaseMgr->ReadyToGoToNextGamePhase());
+        ElevObj->SetBoolField(TEXT("last_phase_reached"), PhaseMgr->IsLastGamePhaseReached());
+        TSharedPtr<FJsonObject> RemainingCosts = MakeShared<FJsonObject>();
+        for (const FItemAmount& Cost : PhaseMgr->GetTargetGamePhaseCosts())
+        {
+            if (Cost.ItemClass && Cost.Amount > 0)
+            {
+                RemainingCosts->SetNumberField(ItemShortName(Cost.ItemClass), Cost.Amount);
+            }
+        }
+        ElevObj->SetObjectField(TEXT("remaining_costs"), RemainingCosts);
+        Root->SetObjectField(TEXT("space_elevator"), ElevObj);
+    }
 
     // 6. Recent in-game chat messages (last 15)
     TArray<TSharedPtr<FJsonValue>> ChatArr;
@@ -912,6 +1069,15 @@ FAIResponse FAIWorldBridge::ExecuteBuild(const TSharedPtr<FJsonObject>& Body)
 
     FVector Location = ReadVectorJson(Body->GetObjectField(TEXT("position")), GetAIPosition(World) + FVector(400, 0, 0));
     const float Yaw = Body->HasField(TEXT("yaw")) ? static_cast<float>(Body->GetNumberField(TEXT("yaw"))) : 0.0f;
+    const bool bSnapToGround = Body->HasField(TEXT("snap_to_ground")) ? Body->GetBoolField(TEXT("snap_to_ground")) : true;
+    const bool bWorldGrid = Body->HasField(TEXT("world_grid")) ? Body->GetBoolField(TEXT("world_grid")) : false;
+
+    if (bWorldGrid)
+    {
+        Location.X = FMath::RoundToDouble(Location.X / 800.0) * 800.0;
+        Location.Y = FMath::RoundToDouble(Location.Y / 800.0) * 800.0;
+        Location.Z = FMath::RoundToDouble(Location.Z / 100.0) * 100.0;
+    }
 
     AFGResourceNode* TargetNode = nullptr;
     if (Body->HasField(TEXT("node_id")) && !Body->GetStringField(TEXT("node_id")).IsEmpty())
@@ -928,6 +1094,13 @@ FAIResponse FAIWorldBridge::ExecuteBuild(const TSharedPtr<FJsonObject>& Body)
         Location = TargetNode->GetActorLocation();
     }
 
+    // Step our visible AI pioneer clear of the build footprint so it never triggers FGCDEncroachingPlayer
+    if (IsAIAgentActor(Owner) && FVector::Dist2D(Owner->GetActorLocation(), Location) < 600.0)
+    {
+        const FVector StepAside = Location + FVector(-700.0, -700.0, 0.0);
+        SetAIPosition(World, StepAside, &Location);
+    }
+
     AFGHologram* Hologram = AFGHologram::SpawnHologramFromRecipe(Recipe, Owner, Location, Cast<APawn>(Owner));
     if (!Hologram)
     {
@@ -939,15 +1112,16 @@ FAIResponse FAIWorldBridge::ExecuteBuild(const TSharedPtr<FJsonObject>& Body)
     HitResult.Location = Location;
     HitResult.ImpactPoint = Location;
     HitResult.ImpactNormal = FVector::UpVector;
+    HitResult.Normal = FVector::UpVector;
 
     if (TargetNode)
     {
         HitResult.HitObjectHandle = FActorInstanceHandle(TargetNode);
         HitResult.Component = TargetNode->FindComponentByClass<UPrimitiveComponent>();
     }
-    else
+    else if (bSnapToGround)
     {
-        // Snap ground buildings onto terrain surface via wide WorldStatic vertical trace
+        // Snap ground buildings onto terrain/foundation surface via wide WorldStatic vertical trace
         FHitResult GroundHit;
         FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(AIBuildGroundTrace), false, Owner);
         TraceParams.AddIgnoredActor(Hologram);
@@ -960,10 +1134,21 @@ FAIResponse FAIWorldBridge::ExecuteBuild(const TSharedPtr<FJsonObject>& Body)
         {
             HitResult = GroundHit;
             Location = GroundHit.ImpactPoint;
+            if (bWorldGrid)
+            {
+                Location.Z = FMath::RoundToDouble(Location.Z / 100.0) * 100.0;
+                HitResult.Location = Location;
+                HitResult.ImpactPoint = Location;
+            }
         }
     }
 
     Hologram->ResetConstructDisqualifiers();
+    // Freshly spawned holograms start hidden; ValidatePlacementAndCost immediately adds
+    // UFGCDInvalidAimLocation whenever IsHidden() is true.
+    Hologram->SetActorHiddenInGame(false);
+    Hologram->PreHologramPlacement(HitResult, true);
+
     const bool bSnapped = Hologram->TrySnapToActor(HitResult);
     if (!bSnapped)
     {
@@ -971,6 +1156,15 @@ FAIResponse FAIWorldBridge::ExecuteBuild(const TSharedPtr<FJsonObject>& Body)
         if (!TargetNode)
         {
             Hologram->SetActorLocationAndRotation(Location, FRotator(0.0f, Yaw, 0.0f));
+        }
+    }
+    Hologram->PostHologramPlacement(HitResult, true);
+    Hologram->SetActorHiddenInGame(false);
+    for (AFGHologram* Child : Hologram->GetHologramChildren())
+    {
+        if (Child)
+        {
+            Child->SetActorHiddenInGame(false);
         }
     }
 
@@ -1013,7 +1207,8 @@ FAIResponse FAIWorldBridge::ExecuteBuild(const TSharedPtr<FJsonObject>& Body)
     }
 
     RemoveInventoryItems(Inventory, Cost);
-    SetAIPosition(World, Built->GetActorLocation());
+    const FVector BuiltLoc = Built->GetActorLocation();
+    SetAIPosition(World, BuiltLoc + FVector(-450.0, -450.0, 0.0), &BuiltLoc);
 
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("id"), Built->GetName());
@@ -1062,6 +1257,77 @@ FAIResponse FAIWorldBridge::ExecuteConfigure(const TSharedPtr<FJsonObject>& Body
         {
             const float Potential = FMath::Clamp(static_cast<float>(Body->GetNumberField(TEXT("clock_speed"))), 0.01f, 2.5f);
             Factory->SetPendingPotential(Potential);
+        }
+    }
+
+    if (Body->HasField(TEXT("standby")))
+    {
+        if (AFGBuildableFactory* Factory = Cast<AFGBuildableFactory>(Building))
+        {
+            Factory->SetIsProductionPaused(Body->GetBoolField(TEXT("standby")));
+        }
+    }
+
+    // Transfer items from AI inventory into GeneratorFuel, Storage, or Manufacturer input
+    if (Body->HasField(TEXT("insert_items")) && Inventory)
+    {
+        UFGInventoryComponent* TargetInv = nullptr;
+        if (AFGBuildableGeneratorFuel* FuelGen = Cast<AFGBuildableGeneratorFuel>(Building))
+        {
+            TargetInv = FuelGen->GetFuelInventory();
+        }
+        else if (AFGBuildableStorage* Storage = Cast<AFGBuildableStorage>(Building))
+        {
+            TargetInv = Storage->GetStorageInventory();
+        }
+        else if (AFGBuildableManufacturer* Manuf = Cast<AFGBuildableManufacturer>(Building))
+        {
+            TargetInv = Manuf->GetInputInventory();
+        }
+
+        if (!TargetInv)
+        {
+            return FAIResponse::Error(400, TEXT("Target building has no insertable inventory"));
+        }
+
+        const TSharedPtr<FJsonObject> ItemsObj = Body->GetObjectField(TEXT("insert_items"));
+        if (ItemsObj.IsValid())
+        {
+            TArray<FInventoryStack> AIStacks;
+            Inventory->GetInventoryStacks(AIStacks);
+
+            for (const auto& Pair : ItemsObj->Values)
+            {
+                const int32 DesiredQty = static_cast<int32>(Pair.Value->AsNumber());
+                if (DesiredQty <= 0)
+                {
+                    continue;
+                }
+                TSubclassOf<UFGItemDescriptor> MatchedClass;
+                for (const FInventoryStack& S : AIStacks)
+                {
+                    if (S.HasItems() && ItemShortName(S.Item.GetItemClass()).Equals(Pair.Key, ESearchCase::IgnoreCase))
+                    {
+                        MatchedClass = S.Item.GetItemClass();
+                        break;
+                    }
+                }
+                if (!MatchedClass)
+                {
+                    return FAIResponse::Error(409, FString::Printf(TEXT("Item not in AI inventory: %s"), *Pair.Key));
+                }
+                const int32 Available = Inventory->GetNumItems(MatchedClass);
+                const int32 ToInsert = FMath::Min(DesiredQty, Available);
+                if (ToInsert > 0)
+                {
+                    FInventoryStack Stack(ToInsert, MatchedClass);
+                    const int32 Added = TargetInv->AddStack(Stack, true);
+                    if (Added > 0)
+                    {
+                        Inventory->Remove(MatchedClass, Added);
+                    }
+                }
+            }
         }
     }
 
@@ -1164,26 +1430,58 @@ FAIResponse FAIWorldBridge::ExecuteConnectBelt(const TSharedPtr<FJsonObject>& Bo
         return FAIResponse::Error(500, TEXT("Failed to spawn conveyor belt hologram"));
     }
 
+    BeltHolo->ResetConstructDisqualifiers();
+    BeltHolo->SetActorHiddenInGame(false);
+
     FHitResult StartHit;
+    StartHit.bBlockingHit = true;
     StartHit.Location = OutConn->GetComponentLocation();
     StartHit.ImpactPoint = OutConn->GetComponentLocation();
+    StartHit.ImpactNormal = FVector::UpVector;
+    StartHit.Normal = FVector::UpVector;
     StartHit.Component = From->FindComponentByClass<UPrimitiveComponent>();
     StartHit.HitObjectHandle = FActorInstanceHandle(From);
-    BeltHolo->SetHologramLocationAndRotation(StartHit);
+    BeltHolo->PreHologramPlacement(StartHit, true);
+    if (!BeltHolo->TrySnapToActor(StartHit))
+    {
+        BeltHolo->SetHologramLocationAndRotation(StartHit);
+    }
+    BeltHolo->PostHologramPlacement(StartHit, true);
     BeltHolo->DoMultiStepPlacement(false);
 
     FHitResult EndHit;
     EndHit.bBlockingHit = true;
     EndHit.Location = InConn->GetComponentLocation();
     EndHit.ImpactPoint = InConn->GetComponentLocation();
+    EndHit.ImpactNormal = FVector::UpVector;
+    EndHit.Normal = FVector::UpVector;
     EndHit.Component = To->FindComponentByClass<UPrimitiveComponent>();
     EndHit.HitObjectHandle = FActorInstanceHandle(To);
-    BeltHolo->SetHologramLocationAndRotation(EndHit);
+    BeltHolo->PreHologramPlacement(EndHit, true);
+    if (!BeltHolo->TrySnapToActor(EndHit))
+    {
+        BeltHolo->SetHologramLocationAndRotation(EndHit);
+    }
+    BeltHolo->PostHologramPlacement(EndHit, true);
+    BeltHolo->SetActorHiddenInGame(false);
     BeltHolo->ValidatePlacementAndCost(GetAIInventory(World));
     if (!BeltHolo->CanConstruct())
     {
-        BeltHolo->Destroy();
-        return FAIResponse::Error(409, TEXT("Belt placement invalid (distance/angle/clearance)"));
+        TArray<TSubclassOf<UFGConstructDisqualifier>> Disqualifiers;
+        BeltHolo->GetConstructDisqualifiers(Disqualifiers);
+        TArray<FString> Reasons;
+        for (TSubclassOf<UFGConstructDisqualifier> D : Disqualifiers)
+        {
+            if (D && !D->GetName().Contains(TEXT("FGCDInitializing")))
+            {
+                Reasons.Add(D->GetName());
+            }
+        }
+        if (Reasons.Num() > 0)
+        {
+            BeltHolo->Destroy();
+            return FAIResponse::Error(409, FString::Printf(TEXT("Belt placement invalid: %s"), *FString::Join(Reasons, TEXT(", "))));
+        }
     }
 
     TArray<AActor*> Constructed;
@@ -1240,26 +1538,58 @@ FAIResponse FAIWorldBridge::ExecuteConnectWire(const TSharedPtr<FJsonObject>& Bo
         return FAIResponse::Error(500, TEXT("Failed to spawn wire hologram"));
     }
 
+    WireHolo->ResetConstructDisqualifiers();
+    WireHolo->SetActorHiddenInGame(false);
+
     FHitResult StartHit;
+    StartHit.bBlockingHit = true;
     StartHit.Location = ConnA->GetComponentLocation();
     StartHit.ImpactPoint = ConnA->GetComponentLocation();
+    StartHit.ImpactNormal = FVector::UpVector;
+    StartHit.Normal = FVector::UpVector;
     StartHit.Component = From->FindComponentByClass<UPrimitiveComponent>();
     StartHit.HitObjectHandle = FActorInstanceHandle(From);
-    WireHolo->SetHologramLocationAndRotation(StartHit);
+    WireHolo->PreHologramPlacement(StartHit, true);
+    if (!WireHolo->TrySnapToActor(StartHit))
+    {
+        WireHolo->SetHologramLocationAndRotation(StartHit);
+    }
+    WireHolo->PostHologramPlacement(StartHit, true);
     WireHolo->DoMultiStepPlacement(false);
 
     FHitResult EndHit;
     EndHit.bBlockingHit = true;
     EndHit.Location = ConnB->GetComponentLocation();
     EndHit.ImpactPoint = ConnB->GetComponentLocation();
+    EndHit.ImpactNormal = FVector::UpVector;
+    EndHit.Normal = FVector::UpVector;
     EndHit.Component = To->FindComponentByClass<UPrimitiveComponent>();
     EndHit.HitObjectHandle = FActorInstanceHandle(To);
-    WireHolo->SetHologramLocationAndRotation(EndHit);
+    WireHolo->PreHologramPlacement(EndHit, true);
+    if (!WireHolo->TrySnapToActor(EndHit))
+    {
+        WireHolo->SetHologramLocationAndRotation(EndHit);
+    }
+    WireHolo->PostHologramPlacement(EndHit, true);
+    WireHolo->SetActorHiddenInGame(false);
     WireHolo->ValidatePlacementAndCost(GetAIInventory(World));
     if (!WireHolo->CanConstruct())
     {
-        WireHolo->Destroy();
-        return FAIResponse::Error(409, TEXT("Wire placement invalid (distance/max connections)"));
+        TArray<TSubclassOf<UFGConstructDisqualifier>> Disqualifiers;
+        WireHolo->GetConstructDisqualifiers(Disqualifiers);
+        TArray<FString> Reasons;
+        for (TSubclassOf<UFGConstructDisqualifier> D : Disqualifiers)
+        {
+            if (D && !D->GetName().Contains(TEXT("FGCDInitializing")))
+            {
+                Reasons.Add(D->GetName());
+            }
+        }
+        if (Reasons.Num() > 0)
+        {
+            WireHolo->Destroy();
+            return FAIResponse::Error(409, FString::Printf(TEXT("Wire placement invalid: %s"), *FString::Join(Reasons, TEXT(", "))));
+        }
     }
 
     TArray<AActor*> Constructed;
@@ -1465,4 +1795,510 @@ FAIResponse FAIWorldBridge::ExecuteChat(const TSharedPtr<FJsonObject>& Body)
 
     ChatMgr->BroadcastChatMessage(ChatMsg, nullptr);
     return FAIResponse::Ok(FString::Printf(TEXT("Sent chat message as %s"), *Sender));
+}
+
+
+// ============================================================================
+// POST /gather (foliage leaves/wood + clearing resource deposit boulders)
+// ============================================================================
+FAIResponse FAIWorldBridge::ExecuteGather(const TSharedPtr<FJsonObject>& Body)
+{
+    UWorld* World = GetGameWorld();
+    UFGInventoryComponent* Inventory = GetAIInventory(World);
+    if (!World || !Inventory)
+    {
+        return FAIResponse::Error(503, TEXT("World or AI inventory not ready"));
+    }
+
+    const FVector Center = Body->HasField(TEXT("position"))
+        ? ReadVectorJson(Body->GetObjectField(TEXT("position")), GetAIPosition(World))
+        : GetAIPosition(World);
+    const float Radius = FMath::Clamp(
+        Body->HasField(TEXT("radius")) ? static_cast<float>(Body->GetNumberField(TEXT("radius"))) : 1500.0f,
+        100.0f, 5000.0f);
+    const int32 MaxCount = FMath::Clamp(
+        Body->HasField(TEXT("max_count")) ? static_cast<int32>(Body->GetNumberField(TEXT("max_count"))) : 25,
+        1, 100);
+    const bool bClearDeposits = Body->HasField(TEXT("clear_deposits")) ? Body->GetBoolField(TEXT("clear_deposits")) : true;
+
+    SetAIPosition(World, Center);
+
+    TMap<FString, int32> GatheredTotals;
+    int32 FoliageRemoved = 0;
+    int32 DepositsCleared = 0;
+
+    // 1. Harvest real foliage instances via AFGFoliageRemovalSubsystem
+    if (AFGFoliageRemovalSubsystem* FoliageSub = AFGFoliageRemovalSubsystem::Get(World))
+    {
+        TMap<UHierarchicalInstancedStaticMeshComponent*, TArray<int32>> Found;
+        FoliageSub->GetFoliageWithinRadius(Center, Radius, Found);
+
+        for (auto& Pair : Found)
+        {
+            if (FoliageRemoved >= MaxCount)
+            {
+                break;
+            }
+            UHierarchicalInstancedStaticMeshComponent* Hism = Pair.Key;
+            if (!Hism)
+            {
+                continue;
+            }
+            UStaticMesh* Mesh = Hism->GetStaticMesh();
+            UFGFoliageResourceUserData* UserData = Mesh ? Mesh->GetAssetUserData<UFGFoliageResourceUserData>() : nullptr;
+            if (!UserData)
+            {
+                continue;
+            }
+
+            // Remove in descending index order so instance IDs remain valid during removal
+            TArray<int32>& Indices = Pair.Value;
+            Indices.Sort([](int32 A, int32 B) { return A > B; });
+
+            const TArray<FItemDropWithChance>& Drops = UserData->GetPickupItems();
+            for (int32 InstIdx : Indices)
+            {
+                if (FoliageRemoved >= MaxCount)
+                {
+                    break;
+                }
+                if (FoliageSub->RemoveFoliageInstance(Hism, InstIdx))
+                {
+                    ++FoliageRemoved;
+                    for (const FItemDropWithChance& DropWithChance : Drops)
+                    {
+                        if (!DropWithChance.Drop.ItemClass)
+                        {
+                            continue;
+                        }
+                        if (DropWithChance.DropChance >= 1.0f || FMath::FRand() <= DropWithChance.DropChance)
+                        {
+                            const int32 Qty = FMath::Max(1, FMath::RandRange(
+                                DropWithChance.Drop.NumItems.Min,
+                                FMath::Max(DropWithChance.Drop.NumItems.Min, DropWithChance.Drop.NumItems.Max)));
+                            FInventoryStack Stack(Qty, DropWithChance.Drop.ItemClass);
+                            const int32 Added = Inventory->AddStack(Stack, true);
+                            if (Added > 0)
+                            {
+                                GatheredTotals.FindOrAdd(ItemShortName(DropWithChance.Drop.ItemClass)) += Added;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Clear hand-mineable resource deposit boulders within radius (e.g. boulders blocking resource nodes)
+    if (bClearDeposits)
+    {
+        TArray<AFGResourceDeposit*> DepositsToClear;
+        for (TActorIterator<AFGResourceDeposit> It(World); It; ++It)
+        {
+            AFGResourceDeposit* Dep = *It;
+            if (Dep && !Dep->IsDepositEmpty() && FVector::Dist(Center, Dep->GetActorLocation()) <= Radius)
+            {
+                DepositsToClear.Add(Dep);
+            }
+        }
+        for (AFGResourceDeposit* Dep : DepositsToClear)
+        {
+            TSubclassOf<UFGItemDescriptor> ResClass = Dep->GetResourceClass();
+            if (ResClass)
+            {
+                FInventoryStack Stack(30, ResClass);
+                const int32 Added = Inventory->AddStack(Stack, true);
+                if (Added > 0)
+                {
+                    GatheredTotals.FindOrAdd(ItemShortName(ResClass)) += Added;
+                }
+            }
+            Dep->Destroy();
+            ++DepositsCleared;
+        }
+    }
+
+    TSharedPtr<FJsonObject> ItemsObj = MakeShared<FJsonObject>();
+    for (const auto& Pair : GatheredTotals)
+    {
+        ItemsObj->SetNumberField(Pair.Key, Pair.Value);
+    }
+
+    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetNumberField(TEXT("foliage_removed"), FoliageRemoved);
+    Data->SetNumberField(TEXT("deposits_cleared"), DepositsCleared);
+    Data->SetObjectField(TEXT("gathered"), ItemsObj);
+    return FAIResponse::Ok(
+        FString::Printf(TEXT("Gathered %d foliage and cleared %d boulders"), FoliageRemoved, DepositsCleared),
+        Data);
+}
+
+// ============================================================================
+// POST /dismantle
+// ============================================================================
+FAIResponse FAIWorldBridge::ExecuteDismantle(const TSharedPtr<FJsonObject>& Body)
+{
+    UWorld* World = GetGameWorld();
+    UFGInventoryComponent* Inventory = GetAIInventory(World);
+    if (!World || !Inventory)
+    {
+        return FAIResponse::Error(503, TEXT("World or AI inventory not ready"));
+    }
+
+    TArray<FString> TargetIds;
+    if (Body->HasField(TEXT("building_id")) && !Body->GetStringField(TEXT("building_id")).IsEmpty())
+    {
+        TargetIds.Add(Body->GetStringField(TEXT("building_id")));
+    }
+    if (Body->HasField(TEXT("building_ids")))
+    {
+        for (const TSharedPtr<FJsonValue>& Val : Body->GetArrayField(TEXT("building_ids")))
+        {
+            if (Val.IsValid() && !Val->AsString().IsEmpty())
+            {
+                TargetIds.AddUnique(Val->AsString());
+            }
+        }
+    }
+
+    if (TargetIds.Num() == 0)
+    {
+        return FAIResponse::Error(400, TEXT("Provide building_id or building_ids to dismantle"));
+    }
+
+    TArray<TSharedPtr<FJsonValue>> DismantledArr;
+    TArray<TSharedPtr<FJsonValue>> FailedArr;
+    TMap<FString, int32> RefundTotals;
+
+    for (const FString& Id : TargetIds)
+    {
+        AFGBuildable* Building = FindBuildingById(World, Id);
+        if (!Building)
+        {
+            FailedArr.Add(MakeShared<FJsonValueString>(Id));
+            continue;
+        }
+        if (!Building->GetClass()->ImplementsInterface(UFGDismantleInterface::StaticClass()))
+        {
+            FailedArr.Add(MakeShared<FJsonValueString>(Id));
+            continue;
+        }
+
+        const FVector BPos = Building->GetActorLocation();
+        SetAIPosition(World, BPos + FVector(-450.0, -450.0, 0.0), &BPos);
+
+        TArray<FInventoryStack> RefundStacks;
+        IFGDismantleInterface::Execute_GetDismantleRefund(Building, RefundStacks, false);
+        for (FInventoryStack& Stack : RefundStacks)
+        {
+            if (Stack.HasItems())
+            {
+                const int32 Added = Inventory->AddStack(Stack, true);
+                if (Added > 0)
+                {
+                    RefundTotals.FindOrAdd(ItemShortName(Stack.Item.GetItemClass())) += Added;
+                }
+            }
+        }
+
+        IFGDismantleInterface::Execute_Dismantle(Building);
+        DismantledArr.Add(MakeShared<FJsonValueString>(Id));
+    }
+
+    TSharedPtr<FJsonObject> RefundObj = MakeShared<FJsonObject>();
+    for (const auto& Pair : RefundTotals)
+    {
+        RefundObj->SetNumberField(Pair.Key, Pair.Value);
+    }
+
+    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetArrayField(TEXT("dismantled"), DismantledArr);
+    Data->SetArrayField(TEXT("not_found"), FailedArr);
+    Data->SetObjectField(TEXT("refunded"), RefundObj);
+
+    if (DismantledArr.Num() == 0)
+    {
+        return FAIResponse::Error(404, TEXT("No matching buildables found to dismantle"));
+    }
+    return FAIResponse::Ok(FString::Printf(TEXT("Dismantled %d buildable(s)"), DismantledArr.Num()), Data);
+}
+
+// ============================================================================
+// POST /connect/pipe
+// ============================================================================
+FAIResponse FAIWorldBridge::ExecuteConnectPipe(const TSharedPtr<FJsonObject>& Body)
+{
+    UWorld* World = GetGameWorld();
+    AActor* Owner = GetAIOwnerActor(World);
+    if (!World || !Owner)
+    {
+        return FAIResponse::Error(503, TEXT("World or AI owner not ready"));
+    }
+
+    AFGBuildable* From = FindBuildingById(World, Body->GetStringField(TEXT("from_building")));
+    AFGBuildable* To = FindBuildingById(World, Body->GetStringField(TEXT("to_building")));
+    if (!From || !To || From == To)
+    {
+        return FAIResponse::Error(400, TEXT("Invalid from_building or to_building"));
+    }
+
+    UFGPipeConnectionComponent* OutConn = nullptr;
+    TArray<UFGPipeConnectionComponent*> FromConns;
+    From->GetComponents<UFGPipeConnectionComponent>(FromConns);
+    for (UFGPipeConnectionComponent* C : FromConns)
+    {
+        if (C && !C->IsConnected() &&
+            (C->GetPipeConnectionType() == EPipeConnectionType::PCT_PRODUCER ||
+             C->GetPipeConnectionType() == EPipeConnectionType::PCT_ANY))
+        {
+            OutConn = C;
+            break;
+        }
+    }
+
+    UFGPipeConnectionComponent* InConn = nullptr;
+    TArray<UFGPipeConnectionComponent*> ToConns;
+    To->GetComponents<UFGPipeConnectionComponent>(ToConns);
+    for (UFGPipeConnectionComponent* C : ToConns)
+    {
+        if (C && !C->IsConnected() &&
+            (C->GetPipeConnectionType() == EPipeConnectionType::PCT_CONSUMER ||
+             C->GetPipeConnectionType() == EPipeConnectionType::PCT_ANY))
+        {
+            InConn = C;
+            break;
+        }
+    }
+
+    if (!OutConn || !InConn)
+    {
+        return FAIResponse::Error(409, TEXT("No free producer/consumer pipe ports found on target buildings"));
+    }
+
+    const int32 Mark = Body->HasField(TEXT("mark")) ? static_cast<int32>(Body->GetNumberField(TEXT("mark"))) : 1;
+    const FString PipeName = (Mark == 2) ? TEXT("PipelineMK2") : TEXT("Pipeline");
+    TSubclassOf<UFGRecipe> PipeRecipe = FindBuildableRecipeByType(World, PipeName);
+    if (!PipeRecipe)
+    {
+        PipeRecipe = FindBuildableRecipeByType(World, FString::Printf(TEXT("PipelineMk%d"), Mark));
+    }
+    if (!PipeRecipe)
+    {
+        return FAIResponse::Error(409, FString::Printf(TEXT("Pipeline recipe not unlocked: %s"), *PipeName));
+    }
+
+    AFGPipelineHologram* PipeHolo = Cast<AFGPipelineHologram>(
+        AFGHologram::SpawnHologramFromRecipe(PipeRecipe, Owner, OutConn->GetComponentLocation(), Cast<APawn>(Owner)));
+    if (!PipeHolo)
+    {
+        return FAIResponse::Error(500, TEXT("Failed to spawn pipeline hologram"));
+    }
+
+    PipeHolo->ResetConstructDisqualifiers();
+    PipeHolo->SetActorHiddenInGame(false);
+
+    FHitResult StartHit;
+    StartHit.bBlockingHit = true;
+    StartHit.Location = OutConn->GetComponentLocation();
+    StartHit.ImpactPoint = OutConn->GetComponentLocation();
+    StartHit.ImpactNormal = FVector::UpVector;
+    StartHit.Normal = FVector::UpVector;
+    StartHit.Component = From->FindComponentByClass<UPrimitiveComponent>();
+    StartHit.HitObjectHandle = FActorInstanceHandle(From);
+    PipeHolo->PreHologramPlacement(StartHit, true);
+    if (!PipeHolo->TrySnapToActor(StartHit))
+    {
+        PipeHolo->SetHologramLocationAndRotation(StartHit);
+    }
+    PipeHolo->PostHologramPlacement(StartHit, true);
+    PipeHolo->DoMultiStepPlacement(false);
+
+    FHitResult EndHit;
+    EndHit.bBlockingHit = true;
+    EndHit.Location = InConn->GetComponentLocation();
+    EndHit.ImpactPoint = InConn->GetComponentLocation();
+    EndHit.ImpactNormal = FVector::UpVector;
+    EndHit.Normal = FVector::UpVector;
+    EndHit.Component = To->FindComponentByClass<UPrimitiveComponent>();
+    EndHit.HitObjectHandle = FActorInstanceHandle(To);
+    PipeHolo->PreHologramPlacement(EndHit, true);
+    if (!PipeHolo->TrySnapToActor(EndHit))
+    {
+        PipeHolo->SetHologramLocationAndRotation(EndHit);
+    }
+    PipeHolo->PostHologramPlacement(EndHit, true);
+    PipeHolo->SetActorHiddenInGame(false);
+    PipeHolo->ValidatePlacementAndCost(GetAIInventory(World));
+
+    if (!PipeHolo->CanConstruct())
+    {
+        TArray<TSubclassOf<UFGConstructDisqualifier>> Disqualifiers;
+        PipeHolo->GetConstructDisqualifiers(Disqualifiers);
+        TArray<FString> Reasons;
+        for (TSubclassOf<UFGConstructDisqualifier> D : Disqualifiers)
+        {
+            if (D && !D->GetName().Contains(TEXT("FGCDInitializing")))
+            {
+                Reasons.Add(D->GetName());
+            }
+        }
+        if (Reasons.Num() > 0)
+        {
+            PipeHolo->Destroy();
+            return FAIResponse::Error(409, FString::Printf(TEXT("Pipe placement invalid: %s"), *FString::Join(Reasons, TEXT(", "))));
+        }
+    }
+
+    TArray<AActor*> Constructed;
+    FNetConstructionID NetId;
+    AActor* BuiltPipe = PipeHolo->Construct(Constructed, NetId);
+    PipeHolo->Destroy();
+
+    if (!BuiltPipe)
+    {
+        return FAIResponse::Error(409, TEXT("Pipeline construction failed"));
+    }
+
+    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetStringField(TEXT("id"), BuiltPipe->GetName());
+    return FAIResponse::Ok(FString::Printf(TEXT("Connected pipe %s -> %s"), *From->GetName(), *To->GetName()), Data);
+}
+
+// ============================================================================
+// POST /power/reset_fuse
+// ============================================================================
+FAIResponse FAIWorldBridge::ExecuteResetFuse()
+{
+    UWorld* World = GetGameWorld();
+    if (!World)
+    {
+        return FAIResponse::Error(503, TEXT("World not ready"));
+    }
+
+    int32 ResetCount = 0;
+    for (TObjectIterator<UFGPowerCircuit> It; It; ++It)
+    {
+        UFGPowerCircuit* Circuit = *It;
+        if (Circuit && Circuit->GetWorld() == World && Circuit->IsFuseTriggered())
+        {
+            Circuit->ResetFuse(nullptr);
+            ++ResetCount;
+        }
+    }
+
+    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetNumberField(TEXT("circuits_reset"), ResetCount);
+    return FAIResponse::Ok(FString::Printf(TEXT("Reset %d tripped power fuse(s)"), ResetCount), Data);
+}
+
+// ============================================================================
+// POST /elevator/pay & POST /elevator/launch
+// ============================================================================
+FAIResponse FAIWorldBridge::ExecuteElevatorPay(const TSharedPtr<FJsonObject>& Body)
+{
+    UWorld* World = GetGameWorld();
+    UFGInventoryComponent* Inventory = GetAIInventory(World);
+    AFGGamePhaseManager* PhaseMgr = World ? AFGGamePhaseManager::Get(World) : nullptr;
+    if (!World || !Inventory || !PhaseMgr)
+    {
+        return FAIResponse::Error(503, TEXT("GamePhaseManager or inventory not ready"));
+    }
+
+    if (PhaseMgr->IsLastGamePhaseReached())
+    {
+        return FAIResponse::Error(409, TEXT("Final Space Elevator phase already reached"));
+    }
+
+    const TSharedPtr<FJsonObject> ItemsObj = Body->GetObjectField(TEXT("items"));
+    if (!ItemsObj.IsValid())
+    {
+        return FAIResponse::Error(400, TEXT("Missing 'items' object"));
+    }
+
+    const TArray<FItemAmount> Remaining = PhaseMgr->GetTargetGamePhaseCosts();
+    int32 TotalPaid = 0;
+
+    for (const auto& Pair : ItemsObj->Values)
+    {
+        const int32 Desired = static_cast<int32>(Pair.Value->AsNumber());
+        if (Desired <= 0)
+        {
+            continue;
+        }
+        TSubclassOf<UFGItemDescriptor> TargetItem;
+        for (const FItemAmount& Cost : Remaining)
+        {
+            if (Cost.ItemClass && ItemShortName(Cost.ItemClass).Equals(Pair.Key, ESearchCase::IgnoreCase))
+            {
+                TargetItem = Cost.ItemClass;
+                break;
+            }
+        }
+        if (!TargetItem)
+        {
+            continue;
+        }
+        const int32 Have = Inventory->GetNumItems(TargetItem);
+        const int32 ToPay = FMath::Min(Desired, Have);
+        if (ToPay > 0)
+        {
+            const int32 Paid = PhaseMgr->PayOffOnTargetGamePhase(FItemAmount(TargetItem, ToPay));
+            if (Paid > 0)
+            {
+                Inventory->Remove(TargetItem, Paid);
+                TotalPaid += Paid;
+            }
+        }
+    }
+
+    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetNumberField(TEXT("items_paid"), TotalPaid);
+    Data->SetBoolField(TEXT("ready_to_launch"), PhaseMgr->ReadyToGoToNextGamePhase());
+    return FAIResponse::Ok(FString::Printf(TEXT("Deposited %d item(s) into Space Elevator"), TotalPaid), Data);
+}
+
+FAIResponse FAIWorldBridge::ExecuteElevatorLaunch()
+{
+    UWorld* World = GetGameWorld();
+    AFGGamePhaseManager* PhaseMgr = World ? AFGGamePhaseManager::Get(World) : nullptr;
+    if (!World || !PhaseMgr)
+    {
+        return FAIResponse::Error(503, TEXT("GamePhaseManager not ready"));
+    }
+
+    if (!PhaseMgr->ReadyToGoToNextGamePhase())
+    {
+        return FAIResponse::Error(409, TEXT("Space Elevator phase is not fully paid yet"));
+    }
+
+    PhaseMgr->GoToNextGamePhase();
+    return FAIResponse::Ok(TEXT("Launched Space Elevator and advanced to next game phase"));
+}
+
+// ============================================================================
+// POST /move
+// ============================================================================
+FAIResponse FAIWorldBridge::ExecuteMove(const TSharedPtr<FJsonObject>& Body)
+{
+    UWorld* World = GetGameWorld();
+    if (!World)
+    {
+        return FAIResponse::Error(503, TEXT("World not ready"));
+    }
+
+    const FVector Target = ReadVectorJson(Body->GetObjectField(TEXT("position")), GetAIPosition(World));
+    SetAIPosition(World, Target);
+
+    if (Body->HasField(TEXT("yaw")))
+    {
+        if (AActor* Owner = GetAIOwnerActor(World))
+        {
+            const float Yaw = static_cast<float>(Body->GetNumberField(TEXT("yaw")));
+            Owner->SetActorRotation(FRotator(0.0f, Yaw, 0.0f));
+        }
+    }
+
+    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetObjectField(TEXT("position"), MakeVectorJson(GetAIPosition(World)));
+    return FAIResponse::Ok(TEXT("Moved AI pioneer"), Data);
 }
