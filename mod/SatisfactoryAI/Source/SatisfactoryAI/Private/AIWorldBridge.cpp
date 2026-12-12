@@ -33,6 +33,7 @@
 #include "FGResearchTree.h"
 #include "FGResearchTreeNode.h"
 #include "FGPipeConnectionComponent.h"
+#include "FGPipeConnectionComponentHyper.h"
 #include "FGPlayerController.h"
 #include "FGPlayerState.h"
 #include "FGPowerCircuit.h"
@@ -2397,43 +2398,79 @@ FAIResponse FAIWorldBridge::ExecuteConnectPipe(const TSharedPtr<FJsonObject>& Bo
         return FAIResponse::Error(400, TEXT("Invalid from_building or to_building"));
     }
 
-    UFGPipeConnectionComponent* OutConn = nullptr;
-    TArray<UFGPipeConnectionComponent*> FromConns;
-    From->GetComponents<UFGPipeConnectionComponent>(FromConns);
-    for (UFGPipeConnectionComponent* C : FromConns)
-    {
-        if (C && !C->IsConnected() &&
-            (C->GetPipeConnectionType() == EPipeConnectionType::PCT_PRODUCER ||
-             C->GetPipeConnectionType() == EPipeConnectionType::PCT_ANY))
-        {
-            OutConn = C;
-            break;
-        }
-    }
+    const bool bIsHypertube = Body->HasField(TEXT("hypertube")) && Body->GetBoolField(TEXT("hypertube"));
+    FVector StartLoc = FVector::ZeroVector;
+    FVector EndLoc = FVector::ZeroVector;
 
-    UFGPipeConnectionComponent* InConn = nullptr;
-    TArray<UFGPipeConnectionComponent*> ToConns;
-    To->GetComponents<UFGPipeConnectionComponent>(ToConns);
-    for (UFGPipeConnectionComponent* C : ToConns)
+    if (bIsHypertube)
     {
-        if (C && !C->IsConnected() &&
-            (C->GetPipeConnectionType() == EPipeConnectionType::PCT_CONSUMER ||
-             C->GetPipeConnectionType() == EPipeConnectionType::PCT_ANY))
+        UFGPipeConnectionComponentHyper* OutHyper = nullptr;
+        TArray<UFGPipeConnectionComponentHyper*> FromH;
+        From->GetComponents<UFGPipeConnectionComponentHyper>(FromH);
+        for (UFGPipeConnectionComponentHyper* C : FromH)
         {
-            InConn = C;
-            break;
+            if (C && !C->IsConnected())
+            {
+                OutHyper = C;
+                break;
+            }
         }
+        UFGPipeConnectionComponentHyper* InHyper = nullptr;
+        TArray<UFGPipeConnectionComponentHyper*> ToH;
+        To->GetComponents<UFGPipeConnectionComponentHyper>(ToH);
+        for (UFGPipeConnectionComponentHyper* C : ToH)
+        {
+            if (C && !C->IsConnected())
+            {
+                InHyper = C;
+                break;
+            }
+        }
+        StartLoc = OutHyper ? OutHyper->GetComponentLocation() : (From->GetActorLocation() + FVector(0.0f, 0.0f, 175.0f));
+        EndLoc = InHyper ? InHyper->GetComponentLocation() : (To->GetActorLocation() + FVector(0.0f, 0.0f, 175.0f));
     }
-
-    if (!OutConn || !InConn)
+    else
     {
-        return FAIResponse::Error(409, TEXT("No free producer/consumer pipe ports found on target buildings"));
+        UFGPipeConnectionComponent* OutConn = nullptr;
+        TArray<UFGPipeConnectionComponent*> FromConns;
+        From->GetComponents<UFGPipeConnectionComponent>(FromConns);
+        for (UFGPipeConnectionComponent* C : FromConns)
+        {
+            if (C && !C->IsConnected() &&
+                (C->GetPipeConnectionType() == EPipeConnectionType::PCT_PRODUCER ||
+                 C->GetPipeConnectionType() == EPipeConnectionType::PCT_ANY))
+            {
+                OutConn = C;
+                break;
+            }
+        }
+
+        UFGPipeConnectionComponent* InConn = nullptr;
+        TArray<UFGPipeConnectionComponent*> ToConns;
+        To->GetComponents<UFGPipeConnectionComponent>(ToConns);
+        for (UFGPipeConnectionComponent* C : ToConns)
+        {
+            if (C && !C->IsConnected() &&
+                (C->GetPipeConnectionType() == EPipeConnectionType::PCT_CONSUMER ||
+                 C->GetPipeConnectionType() == EPipeConnectionType::PCT_ANY))
+            {
+                InConn = C;
+                break;
+            }
+        }
+
+        if (!OutConn || !InConn)
+        {
+            return FAIResponse::Error(409, TEXT("No free producer/consumer pipe ports found on target buildings"));
+        }
+        StartLoc = OutConn->GetComponentLocation();
+        EndLoc = InConn->GetComponentLocation();
     }
 
     const int32 Mark = Body->HasField(TEXT("mark")) ? static_cast<int32>(Body->GetNumberField(TEXT("mark"))) : 1;
-    const FString PipeName = (Mark == 2) ? TEXT("PipelineMK2") : TEXT("Pipeline");
+    const FString PipeName = bIsHypertube ? TEXT("PipeHyper") : ((Mark == 2) ? TEXT("PipelineMK2") : TEXT("Pipeline"));
     TSubclassOf<UFGRecipe> PipeRecipe = FindBuildableRecipeByType(World, PipeName);
-    if (!PipeRecipe)
+    if (!PipeRecipe && !bIsHypertube)
     {
         PipeRecipe = FindBuildableRecipeByType(World, FString::Printf(TEXT("PipelineMk%d"), Mark));
     }
@@ -2443,7 +2480,7 @@ FAIResponse FAIWorldBridge::ExecuteConnectPipe(const TSharedPtr<FJsonObject>& Bo
     }
 
     AFGPipelineHologram* PipeHolo = Cast<AFGPipelineHologram>(
-        AFGHologram::SpawnHologramFromRecipe(PipeRecipe, Owner, OutConn->GetComponentLocation(), Cast<APawn>(Owner)));
+        AFGHologram::SpawnHologramFromRecipe(PipeRecipe, Owner, StartLoc, Cast<APawn>(Owner)));
     if (!PipeHolo)
     {
         return FAIResponse::Error(500, TEXT("Failed to spawn pipeline hologram"));
@@ -2454,8 +2491,8 @@ FAIResponse FAIWorldBridge::ExecuteConnectPipe(const TSharedPtr<FJsonObject>& Bo
 
     FHitResult StartHit;
     StartHit.bBlockingHit = true;
-    StartHit.Location = OutConn->GetComponentLocation();
-    StartHit.ImpactPoint = OutConn->GetComponentLocation();
+    StartHit.Location = StartLoc;
+    StartHit.ImpactPoint = StartLoc;
     StartHit.ImpactNormal = FVector::UpVector;
     StartHit.Normal = FVector::UpVector;
     StartHit.Component = From->FindComponentByClass<UPrimitiveComponent>();
@@ -2470,8 +2507,8 @@ FAIResponse FAIWorldBridge::ExecuteConnectPipe(const TSharedPtr<FJsonObject>& Bo
 
     FHitResult EndHit;
     EndHit.bBlockingHit = true;
-    EndHit.Location = InConn->GetComponentLocation();
-    EndHit.ImpactPoint = InConn->GetComponentLocation();
+    EndHit.Location = EndLoc;
+    EndHit.ImpactPoint = EndLoc;
     EndHit.ImpactNormal = FVector::UpVector;
     EndHit.Normal = FVector::UpVector;
     EndHit.Component = To->FindComponentByClass<UPrimitiveComponent>();
@@ -2922,7 +2959,8 @@ FAIResponse FAIWorldBridge::ExecuteMamResearch(const TSharedPtr<FJsonObject>& Bo
         return FAIResponse::Ok(TEXT("Scanned 1 Hard Drive; call /mam/claim_hard_drive with one of the rolled schematics"), Data);
     }
 
-    // Standard MAM tree node research
+    // Standard MAM tree node research (with optional 'tree' filter to disambiguate duplicate display names)
+    const FString TreeFilter = Body->HasField(TEXT("tree")) ? Body->GetStringField(TEXT("tree")) : TEXT("");
     ResMgr->UpdateUnlockedResearchTrees();
     TSubclassOf<UFGSchematic> FoundSchematic = nullptr;
     TArray<TSubclassOf<UFGResearchTree>> AllTrees;
@@ -2930,6 +2968,14 @@ FAIResponse FAIWorldBridge::ExecuteMamResearch(const TSharedPtr<FJsonObject>& Bo
     for (TSubclassOf<UFGResearchTree> Tree : AllTrees)
     {
         if (!Tree) continue;
+        if (!TreeFilter.IsEmpty())
+        {
+            const FString TreeName = UFGResearchTree::GetDisplayName(Tree).ToString();
+            if (!TreeName.Contains(TreeFilter, ESearchCase::IgnoreCase))
+            {
+                continue;
+            }
+        }
         for (UFGResearchTreeNode* Node : UFGResearchTree::GetNodes(Tree))
         {
             if (!IsValid(Node)) continue;
