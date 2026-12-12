@@ -36,12 +36,28 @@
 #include "FGPipeConnectionComponentHyper.h"
 #include "Buildables/FGBuildableRailroadStation.h"
 #include "Buildables/FGBuildableTrainPlatformCargo.h"
+#include "Buildables/FGBuildableSplitterSmart.h"
+#include "Buildables/FGBuildableDroneStation.h"
+#include "Buildables/FGBuildablePortalBase.h"
+#include "FGCalendarRewards.h"
+#include "FGDroneStationInfo.h"
+#include "FGEventSubsystem.h"
+#include "FGFallingGiftBundle.h"
 #include "FGRailroadSubsystem.h"
 #include "FGRailroadTimeTable.h"
 #include "FGRailroadTrackConnectionComponent.h"
+#include "FGResourceSinkSubsystem.h"
 #include "FGTrain.h"
 #include "FGTrainStationIdentifier.h"
+#include "FGUnlockSubsystem.h"
 #include "Hologram/FGRailroadTrackHologram.h"
+#include "Resources/FGAnyUndefinedDescriptor.h"
+#include "Resources/FGNoneDescriptor.h"
+#include "Resources/FGOverflowDescriptor.h"
+#include "Resources/FGResourceNodeBase.h"
+#include "Resources/FGWildCardDescriptor.h"
+#include "Unlocks/FGUnlock.h"
+#include "Unlocks/FGUnlockGiveItem.h"
 #include "FGPlayerController.h"
 #include "FGPlayerState.h"
 #include "FGPowerCircuit.h"
@@ -690,13 +706,13 @@ AFGBuildable* FAIWorldBridge::FindBuildingById(UWorld* World, const FString& Bui
     return nullptr;
 }
 
-AFGResourceNode* FAIWorldBridge::FindResourceNodeById(UWorld* World, const FString& NodeId) const
+AFGResourceNodeBase* FAIWorldBridge::FindResourceNodeById(UWorld* World, const FString& NodeId) const
 {
     if (!World)
     {
         return nullptr;
     }
-    for (TActorIterator<AFGResourceNode> It(World); It; ++It)
+    for (TActorIterator<AFGResourceNodeBase> It(World); It; ++It)
     {
         if (It->GetName().Equals(NodeId, ESearchCase::IgnoreCase))
         {
@@ -893,22 +909,29 @@ FAIResponse FAIWorldBridge::BuildWorldState()
     PowerObj->SetBoolField(TEXT("fuse_tripped"), bAnyFuseTripped);
     Root->SetObjectField(TEXT("power"), PowerObj);
 
-    // 4. Nearby resource nodes (within 500m of AI anchor to keep payload compact)
+    // 4. Nearby resource nodes & Resource Well Cores (within 500m of AI anchor)
     constexpr double NodeSearchRadiusCm = 50000.0;
     TArray<TSharedPtr<FJsonValue>> NodesArr;
-    for (TActorIterator<AFGResourceNode> It(World); It; ++It)
+    for (TActorIterator<AFGResourceNodeBase> It(World); It; ++It)
     {
-        AFGResourceNode* Node = *It;
-        if (!Node || FVector::Dist(AILoc, Node->GetActorLocation()) > NodeSearchRadiusCm)
+        AFGResourceNodeBase* NodeBase = *It;
+        if (!NodeBase || FVector::Dist(AILoc, NodeBase->GetActorLocation()) > NodeSearchRadiusCm)
         {
             continue;
         }
         TSharedPtr<FJsonObject> NObj = MakeShared<FJsonObject>();
-        NObj->SetStringField(TEXT("id"), Node->GetName());
-        NObj->SetStringField(TEXT("resource"), ItemShortName(Node->GetResourceClass()));
-        NObj->SetStringField(TEXT("purity"), PurityToString(Node->GetResourcePurity()));
-        NObj->SetObjectField(TEXT("position"), MakeVectorJson(Node->GetActorLocation()));
-        NObj->SetBoolField(TEXT("occupied"), Node->IsOccupied());
+        NObj->SetStringField(TEXT("id"), NodeBase->GetName());
+        NObj->SetStringField(TEXT("resource"), ItemShortName(NodeBase->GetResourceClass()));
+        if (AFGResourceNode* StdNode = Cast<AFGResourceNode>(NodeBase))
+        {
+            NObj->SetStringField(TEXT("purity"), PurityToString(StdNode->GetResourcePurity()));
+        }
+        else
+        {
+            NObj->SetStringField(TEXT("purity"), TEXT("well_core"));
+        }
+        NObj->SetObjectField(TEXT("position"), MakeVectorJson(NodeBase->GetActorLocation()));
+        NObj->SetBoolField(TEXT("occupied"), NodeBase->IsOccupied());
         NodesArr.Add(MakeShared<FJsonValueObject>(NObj));
     }
     Root->SetArrayField(TEXT("resource_nodes"), NodesArr);
@@ -1190,6 +1213,121 @@ FAIResponse FAIWorldBridge::BuildWorldState()
     }
     Root->SetArrayField(TEXT("world_pickups"), PickupArr);
 
+    // 5f. Trains & Train Stations
+    TArray<TSharedPtr<FJsonValue>> TrainsArr;
+    TArray<TSharedPtr<FJsonValue>> TrainStationsArr;
+    if (AFGRailroadSubsystem* RailSub = AFGRailroadSubsystem::Get(World))
+    {
+        TArray<AFGTrain*> Trains;
+        RailSub->GetAllTrains(Trains);
+        for (AFGTrain* T : Trains)
+        {
+            if (!IsValid(T)) continue;
+            TSharedPtr<FJsonObject> TObj = MakeShared<FJsonObject>();
+            TObj->SetStringField(TEXT("id"), T->GetName());
+            TObj->SetStringField(TEXT("name"), T->GetTrainName().ToString());
+            TObj->SetBoolField(TEXT("self_driving"), T->IsSelfDrivingEnabled());
+            TArray<TSharedPtr<FJsonValue>> StopsArr;
+            if (AFGRailroadTimeTable* TT = T->GetTimeTable())
+            {
+                TArray<FTimeTableStop> Stops;
+                TT->GetStops(Stops);
+                for (const FTimeTableStop& Stp : Stops)
+                {
+                    if (Stp.Station)
+                    {
+                        StopsArr.Add(MakeShared<FJsonValueString>(Stp.Station->GetStationName().ToString()));
+                    }
+                }
+            }
+            TObj->SetArrayField(TEXT("stops"), StopsArr);
+            TrainsArr.Add(MakeShared<FJsonValueObject>(TObj));
+        }
+
+        TArray<AFGTrainStationIdentifier*> Stations;
+        RailSub->GetAllTrainStations(Stations);
+        for (AFGTrainStationIdentifier* S : Stations)
+        {
+            if (!IsValid(S)) continue;
+            TSharedPtr<FJsonObject> SObj = MakeShared<FJsonObject>();
+            SObj->SetStringField(TEXT("id"), S->GetStation() ? S->GetStation()->GetName() : S->GetName());
+            SObj->SetStringField(TEXT("name"), S->GetStationName().ToString());
+            if (S->GetStation())
+            {
+                SObj->SetObjectField(TEXT("position"), MakeVectorJson(S->GetStation()->GetActorLocation()));
+            }
+            TrainStationsArr.Add(MakeShared<FJsonValueObject>(SObj));
+        }
+    }
+    Root->SetArrayField(TEXT("trains"), TrainsArr);
+    Root->SetArrayField(TEXT("train_stations"), TrainStationsArr);
+
+    // 5g. Drone Stations
+    TArray<TSharedPtr<FJsonValue>> DroneStationsArr;
+    for (TActorIterator<AFGBuildableDroneStation> It(World); It; ++It)
+    {
+        AFGBuildableDroneStation* DS = *It;
+        if (!IsValid(DS)) continue;
+        TSharedPtr<FJsonObject> DObj = MakeShared<FJsonObject>();
+        DObj->SetStringField(TEXT("id"), DS->GetName());
+        DObj->SetObjectField(TEXT("position"), MakeVectorJson(DS->GetActorLocation()));
+        if (AFGDroneStationInfo* Info = DS->GetInfo())
+        {
+            DObj->SetStringField(TEXT("name"), Info->GetBuildingTag_Implementation());
+            if (AFGDroneStationInfo* Paired = Info->GetPairedStation())
+            {
+                DObj->SetStringField(TEXT("paired_station"), Paired->GetBuildingTag_Implementation());
+            }
+        }
+        DroneStationsArr.Add(MakeShared<FJsonValueObject>(DObj));
+    }
+    Root->SetArrayField(TEXT("drone_stations"), DroneStationsArr);
+
+    // 5h. AWESOME Sink Coupons
+    if (AFGResourceSinkSubsystem* SinkSub = AFGResourceSinkSubsystem::Get(World))
+    {
+        TSharedPtr<FJsonObject> SinkObj = MakeShared<FJsonObject>();
+        SinkObj->SetNumberField(TEXT("coupons"), SinkSub->GetNumCoupons());
+        SinkObj->SetNumberField(TEXT("points_to_next_coupon"), static_cast<double>(SinkSub->GetNumPointsToNextCoupon(EResourceSinkTrack::RST_Default)));
+        Root->SetObjectField(TEXT("sink"), SinkObj);
+    }
+
+    // 5i. FICSMAS Seasonal Event (status, falling gifts, opened advent calendar days)
+    {
+        TSharedPtr<FJsonObject> FicsObj = MakeShared<FJsonObject>();
+        bool bFicsmasActive = false;
+        TArray<TSharedPtr<FJsonValue>> OpenedDaysArr;
+        if (AFGEventSubsystem* EvSub = AFGEventSubsystem::Get(World))
+        {
+            bFicsmasActive = EvSub->IsEventActive(EEvents::EV_Christmas);
+            if (TSubclassOf<UFGCalendarRewards> RewardsCls = EvSub->GetCalendarRewardsClass())
+            {
+                if (const FCalendarData* CalData = EvSub->GetStoredCalendarData(RewardsCls))
+                {
+                    for (int32 SlotIdx : CalData->OpenedSlotsInCalendar)
+                    {
+                        OpenedDaysArr.Add(MakeShared<FJsonValueNumber>(SlotIdx + 1));
+                    }
+                }
+            }
+        }
+        FicsObj->SetBoolField(TEXT("active"), bFicsmasActive);
+        FicsObj->SetArrayField(TEXT("opened_calendar_days"), OpenedDaysArr);
+
+        TArray<TSharedPtr<FJsonValue>> GiftsArr;
+        for (TActorIterator<AFGFallingGiftBundle> It(World); It; ++It)
+        {
+            AFGFallingGiftBundle* Gift = *It;
+            if (!IsValid(Gift)) continue;
+            TSharedPtr<FJsonObject> GObj = MakeShared<FJsonObject>();
+            GObj->SetStringField(TEXT("id"), Gift->GetName());
+            GObj->SetObjectField(TEXT("position"), MakeVectorJson(Gift->GetActorLocation()));
+            GiftsArr.Add(MakeShared<FJsonValueObject>(GObj));
+        }
+        FicsObj->SetArrayField(TEXT("gifts"), GiftsArr);
+        Root->SetObjectField(TEXT("ficsmas"), FicsObj);
+    }
+
     // 6. Recent in-game chat messages (last 15)
     TArray<TSharedPtr<FJsonValue>> ChatArr;
     if (AFGChatManager* ChatMgr = AFGChatManager::Get(World))
@@ -1225,7 +1363,7 @@ FAIResponse FAIWorldBridge::ExecuteMine(const TSharedPtr<FJsonObject>& Body)
 
     const FString NodeId = Body->GetStringField(TEXT("node_id"));
     const int32 Amount = FMath::Clamp(static_cast<int32>(Body->GetNumberField(TEXT("amount"))), 1, 100);
-    AFGResourceNode* Node = FindResourceNodeById(World, NodeId);
+    AFGResourceNodeBase* Node = FindResourceNodeById(World, NodeId);
     if (!Node)
     {
         return FAIResponse::Error(400, FString::Printf(TEXT("Unknown resource node: %s"), *NodeId));
@@ -1324,7 +1462,7 @@ FAIResponse FAIWorldBridge::ExecuteBuild(const TSharedPtr<FJsonObject>& Body)
         Location.Z = FMath::RoundToDouble(Location.Z / 100.0) * 100.0;
     }
 
-    AFGResourceNode* TargetNode = nullptr;
+    AFGResourceNodeBase* TargetNode = nullptr;
     if (Body->HasField(TEXT("node_id")) && !Body->GetStringField(TEXT("node_id")).IsEmpty())
     {
         TargetNode = FindResourceNodeById(World, Body->GetStringField(TEXT("node_id")));
@@ -1496,6 +1634,90 @@ FAIResponse FAIWorldBridge::ExecuteConfigure(const TSharedPtr<FJsonObject>& Body
         Manuf->SetRecipe(Recipe);
     }
 
+    if (Body->HasField(TEXT("power_shards")) && Inventory)
+    {
+        if (AFGBuildableFactory* Factory = Cast<AFGBuildableFactory>(Building))
+        {
+            const int32 DesiredShards = FMath::Clamp(static_cast<int32>(Body->GetNumberField(TEXT("power_shards"))), 0, 3);
+            if (UFGInventoryComponent* PotInv = Factory->GetPotentialInventory())
+            {
+                TArray<FInventoryStack> AIStacks;
+                Inventory->GetInventoryStacks(AIStacks);
+                TSubclassOf<UFGItemDescriptor> ShardClass;
+                for (const FInventoryStack& S : AIStacks)
+                {
+                    if (S.HasItems() && ItemShortName(S.Item.GetItemClass()).Equals(TEXT("CrystalShard"), ESearchCase::IgnoreCase))
+                    {
+                        ShardClass = S.Item.GetItemClass();
+                        break;
+                    }
+                }
+                if (ShardClass)
+                {
+                    const int32 Already = PotInv->GetNumItems(ShardClass);
+                    const int32 NeedAdd = FMath::Max(0, DesiredShards - Already);
+                    const int32 ToMove = FMath::Min(NeedAdd, Inventory->GetNumItems(ShardClass));
+                    if (ToMove > 0)
+                    {
+                        FInventoryStack Stack(ToMove, ShardClass);
+                        const int32 Added = PotInv->AddStack(Stack, true);
+                        if (Added > 0)
+                        {
+                            Inventory->Remove(ShardClass, Added);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if ((Body->HasField(TEXT("somersloops")) || Body->HasField(TEXT("production_boost"))) && Inventory)
+    {
+        if (AFGBuildableFactory* Factory = Cast<AFGBuildableFactory>(Building))
+        {
+            const int32 DesiredSloops = Body->HasField(TEXT("somersloops"))
+                ? FMath::Clamp(static_cast<int32>(Body->GetNumberField(TEXT("somersloops"))), 0, 4)
+                : 0;
+            if (DesiredSloops > 0)
+            {
+                if (UFGInventoryComponent* PotInv = Factory->GetPotentialInventory())
+                {
+                    TArray<FInventoryStack> AIStacks;
+                    Inventory->GetInventoryStacks(AIStacks);
+                    TSubclassOf<UFGItemDescriptor> SloopClass;
+                    for (const FInventoryStack& S : AIStacks)
+                    {
+                        if (S.HasItems() && ItemShortName(S.Item.GetItemClass()).Equals(TEXT("WAT1"), ESearchCase::IgnoreCase))
+                        {
+                            SloopClass = S.Item.GetItemClass();
+                            break;
+                        }
+                    }
+                    if (SloopClass)
+                    {
+                        const int32 Already = PotInv->GetNumItems(SloopClass);
+                        const int32 NeedAdd = FMath::Max(0, DesiredSloops - Already);
+                        const int32 ToMove = FMath::Min(NeedAdd, Inventory->GetNumItems(SloopClass));
+                        if (ToMove > 0)
+                        {
+                            FInventoryStack Stack(ToMove, SloopClass);
+                            const int32 Added = PotInv->AddStack(Stack, true);
+                            if (Added > 0)
+                            {
+                                Inventory->Remove(SloopClass, Added);
+                            }
+                        }
+                    }
+                }
+            }
+            if (Body->HasField(TEXT("production_boost")))
+            {
+                const float Boost = FMath::Clamp(static_cast<float>(Body->GetNumberField(TEXT("production_boost"))), 1.0f, 2.0f);
+                Factory->SetPendingProductionBoost(Boost);
+            }
+        }
+    }
+
     if (Body->HasField(TEXT("clock_speed")))
     {
         if (AFGBuildableFactory* Factory = Cast<AFGBuildableFactory>(Building))
@@ -1529,6 +1751,109 @@ FAIResponse FAIWorldBridge::ExecuteConfigure(const TSharedPtr<FJsonObject>& Body
         if (AFGBuildableTrainPlatformCargo* Cargo = Cast<AFGBuildableTrainPlatformCargo>(Building))
         {
             Cargo->SetIsInLoadMode(Body->GetBoolField(TEXT("load_mode")));
+        }
+    }
+
+    if (Body->HasField(TEXT("splitter_rules")))
+    {
+        if (AFGBuildableSplitterSmart* Smart = Cast<AFGBuildableSplitterSmart>(Building))
+        {
+            const TSharedPtr<FJsonObject> RulesObj = Body->GetObjectField(TEXT("splitter_rules"));
+            if (RulesObj.IsValid())
+            {
+                auto ResolveFilter = [&](const FString& Name) -> TSubclassOf<UFGItemDescriptor>
+                {
+                    if (Name.Equals(TEXT("Any"), ESearchCase::IgnoreCase) || Name.Equals(TEXT("Wildcard"), ESearchCase::IgnoreCase))
+                        return UFGWildCardDescriptor::StaticClass();
+                    if (Name.Equals(TEXT("Overflow"), ESearchCase::IgnoreCase))
+                        return UFGOverflowDescriptor::StaticClass();
+                    if (Name.Equals(TEXT("None"), ESearchCase::IgnoreCase))
+                        return UFGNoneDescriptor::StaticClass();
+                    if (Name.Equals(TEXT("AnyUndefined"), ESearchCase::IgnoreCase))
+                        return UFGAnyUndefinedDescriptor::StaticClass();
+                    // Match unlocked recipe product item class by short name
+                    if (AFGRecipeManager* RecMgr = AFGRecipeManager::Get(World))
+                    {
+                        TArray<TSubclassOf<UFGRecipe>> Recipes;
+                        RecMgr->GetAllAvailableRecipes(Recipes);
+                        for (TSubclassOf<UFGRecipe> R : Recipes)
+                        {
+                            for (const FItemAmount& Prod : UFGRecipe::GetProducts(R))
+                            {
+                                if (Prod.ItemClass && ItemShortName(Prod.ItemClass).Equals(Name, ESearchCase::IgnoreCase))
+                                {
+                                    return Prod.ItemClass;
+                                }
+                            }
+                        }
+                    }
+                    return UFGNoneDescriptor::StaticClass();
+                };
+
+                TArray<FSplitterSortRule> NewRules;
+                const TPair<FString, int32> Outputs[] = {
+                    {TEXT("left"), 0}, {TEXT("center"), 1}, {TEXT("right"), 2}
+                };
+                for (const auto& Out : Outputs)
+                {
+                    if (RulesObj->HasField(Out.Key))
+                    {
+                        TSubclassOf<UFGItemDescriptor> Desc = ResolveFilter(RulesObj->GetStringField(Out.Key));
+                        NewRules.Add(FSplitterSortRule(Desc, Out.Value));
+                    }
+                }
+                if (NewRules.Num() > 0)
+                {
+                    Smart->SetSortRules(NewRules);
+                }
+            }
+        }
+    }
+
+    if (Body->HasField(TEXT("port_name")) || Body->HasField(TEXT("pair_station")))
+    {
+        if (AFGBuildableDroneStation* DS = Cast<AFGBuildableDroneStation>(Building))
+        {
+            if (AFGDroneStationInfo* Info = DS->GetInfo())
+            {
+                if (Body->HasField(TEXT("port_name")))
+                {
+                    Info->SetBuildingTag_Implementation(Body->GetStringField(TEXT("port_name")));
+                }
+                if (Body->HasField(TEXT("pair_station")))
+                {
+                    const FString TargetKey = Body->GetStringField(TEXT("pair_station"));
+                    for (TActorIterator<AFGBuildableDroneStation> It(World); It; ++It)
+                    {
+                        AFGBuildableDroneStation* Other = *It;
+                        if (!IsValid(Other) || Other == DS || !Other->GetInfo()) continue;
+                        if (Other->GetName().Equals(TargetKey, ESearchCase::IgnoreCase) ||
+                            Other->GetInfo()->GetBuildingTag_Implementation().Equals(TargetKey, ESearchCase::IgnoreCase))
+                        {
+                            Info->PairStation(Other->GetInfo());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (Body->HasField(TEXT("portal_name")) || Body->HasField(TEXT("link_portal")))
+    {
+        if (AFGBuildablePortalBase* Portal = Cast<AFGBuildablePortalBase>(Building))
+        {
+            if (Body->HasField(TEXT("portal_name")))
+            {
+                Portal->SetPortalName(FText::FromString(Body->GetStringField(TEXT("portal_name"))));
+            }
+            if (Body->HasField(TEXT("link_portal")))
+            {
+                if (AFGBuildablePortalBase* Other = Cast<AFGBuildablePortalBase>(FindBuildingById(World, Body->GetStringField(TEXT("link_portal")))))
+                {
+                    Portal->MakeLinkToPortal(Other);
+                }
+            }
         }
     }
 
@@ -2283,6 +2608,42 @@ FAIResponse FAIWorldBridge::ExecuteGather(const TSharedPtr<FJsonObject>& Body)
                 {
                     Pickup->Destroy();
                 }
+                ++PickupsCollected;
+            }
+        }
+    }
+
+    // 4. Collect nearby FICSMAS Falling Gift Bundles (AFGFallingGiftBundle)
+    const bool bCollectGifts = Body->HasField(TEXT("collect_gifts")) ? Body->GetBoolField(TEXT("collect_gifts")) : true;
+    if (bCollectGifts)
+    {
+        AFGCharacterPlayer* GiftChar = Cast<AFGCharacterPlayer>(GetAIOwnerActor(World));
+        if (!GiftChar)
+        {
+            GiftChar = GetPrimaryPioneer(World);
+        }
+        TArray<AFGFallingGiftBundle*> GiftsToTake;
+        for (TActorIterator<AFGFallingGiftBundle> It(World); It; ++It)
+        {
+            AFGFallingGiftBundle* Gift = *It;
+            if (!IsValid(Gift)) continue;
+            if (!PickupIdFilter.IsEmpty())
+            {
+                if (!Gift->GetName().Equals(PickupIdFilter, ESearchCase::IgnoreCase)) continue;
+            }
+            else if (FVector::Dist(Center, Gift->GetActorLocation()) > Radius)
+            {
+                continue;
+            }
+            GiftsToTake.Add(Gift);
+        }
+        for (AFGFallingGiftBundle* Gift : GiftsToTake)
+        {
+            if (GiftChar)
+            {
+                FUseState UseState;
+                Gift->OnUse_Implementation(GiftChar, UseState);
+                GatheredTotals.FindOrAdd(TEXT("Gift")) += 1;
                 ++PickupsCollected;
             }
         }
@@ -3367,4 +3728,166 @@ FAIResponse FAIWorldBridge::ExecuteTrainTimetable(const TSharedPtr<FJsonObject>&
     Data->SetStringField(TEXT("train_name"), TargetTrain->GetTrainName().ToString());
     Data->SetBoolField(TEXT("self_driving"), bSelfDriving);
     return FAIResponse::Ok(FString::Printf(TEXT("Configured timetable for train %s"), *TargetTrain->GetName()), Data);
+}
+
+// ============================================================================
+// POST /sink/buy (Purchase AWESOME Shop schematic using Sink Coupons)
+// ============================================================================
+FAIResponse FAIWorldBridge::ExecuteSinkBuy(const TSharedPtr<FJsonObject>& Body)
+{
+    UWorld* World = GetGameWorld();
+    AFGResourceSinkSubsystem* SinkSub = World ? AFGResourceSinkSubsystem::Get(World) : nullptr;
+    AFGSchematicManager* SchMgr = World ? AFGSchematicManager::Get(World) : nullptr;
+    if (!World || !SinkSub || !SchMgr)
+    {
+        return FAIResponse::Error(503, TEXT("World, ResourceSinkSubsystem, or SchematicManager not ready"));
+    }
+
+    const FString Target = Body->HasField(TEXT("schematic")) ? Body->GetStringField(TEXT("schematic")) : TEXT("");
+    if (Target.IsEmpty())
+    {
+        return FAIResponse::Error(400, TEXT("Missing 'schematic' to buy from AWESOME Shop"));
+    }
+
+    TSubclassOf<UFGSchematic> Chosen = nullptr;
+    TArray<TSubclassOf<UFGSchematic>> AllSchematics;
+    SchMgr->GetAllSchematics(AllSchematics);
+    for (TSubclassOf<UFGSchematic> S : AllSchematics)
+    {
+        if (!S) continue;
+        if (SchematicShortName(S).Equals(Target, ESearchCase::IgnoreCase) ||
+            UFGSchematic::GetSchematicDisplayName(S).ToString().Equals(Target, ESearchCase::IgnoreCase))
+        {
+            Chosen = S;
+            break;
+        }
+    }
+    if (!Chosen)
+    {
+        return FAIResponse::Error(404, FString::Printf(TEXT("AWESOME Shop schematic not found: %s"), *Target));
+    }
+    if (SchMgr->IsSchematicPurchased(Chosen))
+    {
+        return FAIResponse::Ok(FString::Printf(TEXT("Schematic already owned: %s"), *SchematicShortName(Chosen)));
+    }
+
+    int32 CouponCost = 0;
+    for (const FItemAmount& Cost : UFGSchematic::GetCost(Chosen))
+    {
+        CouponCost += Cost.Amount;
+    }
+    const int32 HaveCoupons = SinkSub->GetNumCoupons();
+    if (HaveCoupons < CouponCost)
+    {
+        return FAIResponse::Error(409, FString::Printf(TEXT("Not enough AWESOME Sink coupons: need %d, have %d"), CouponCost, HaveCoupons));
+    }
+
+    if (CouponCost > 0)
+    {
+        SinkSub->RemoveResourceSinkCoupons(CouponCost);
+    }
+    SchMgr->GiveAccessToSchematic(Chosen, nullptr);
+
+    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetStringField(TEXT("schematic"), SchematicShortName(Chosen));
+    Data->SetNumberField(TEXT("coupons_spent"), CouponCost);
+    Data->SetNumberField(TEXT("coupons_remaining"), SinkSub->GetNumCoupons());
+    return FAIResponse::Ok(FString::Printf(TEXT("Purchased AWESOME Shop schematic: %s"), *UFGSchematic::GetSchematicDisplayName(Chosen).ToString()), Data);
+}
+
+// ============================================================================
+// POST /ficsmas/calendar (Open an unlocked FICSMAS Advent Calendar day 1..25)
+// ============================================================================
+FAIResponse FAIWorldBridge::ExecuteFicsmasCalendar(const TSharedPtr<FJsonObject>& Body)
+{
+    UWorld* World = GetGameWorld();
+    AFGEventSubsystem* EvSub = World ? AFGEventSubsystem::Get(World) : nullptr;
+    UFGInventoryComponent* Inventory = GetAIInventory(World);
+    AFGUnlockSubsystem* UnlockSub = World ? AFGUnlockSubsystem::Get(World) : nullptr;
+    if (!World || !EvSub || !Inventory)
+    {
+        return FAIResponse::Error(503, TEXT("World, EventSubsystem, or AI inventory not ready"));
+    }
+
+    if (!EvSub->IsEventActive(EEvents::EV_Christmas))
+    {
+        return FAIResponse::Error(409, TEXT("FICSMAS seasonal event is not currently active"));
+    }
+
+    const int32 Day = Body->HasField(TEXT("day")) ? static_cast<int32>(Body->GetNumberField(TEXT("day"))) : 1;
+    if (Day < 1 || Day > 25)
+    {
+        return FAIResponse::Error(400, TEXT("Day must be between 1 and 25"));
+    }
+    if (!EvSub->CanOpenCalendarSlot(EEvents::EV_Christmas, Day))
+    {
+        return FAIResponse::Error(409, FString::Printf(TEXT("FICSMAS calendar day %d is not unlocked yet"), Day));
+    }
+
+    TSubclassOf<UFGCalendarRewards> RewardsCls = EvSub->GetCalendarRewardsClass();
+    if (!RewardsCls)
+    {
+        return FAIResponse::Error(500, TEXT("FICSMAS CalendarRewards class not configured"));
+    }
+
+    FCalendarData CalData;
+    if (const FCalendarData* Existing = EvSub->GetStoredCalendarData(RewardsCls))
+    {
+        CalData = *Existing;
+    }
+    const int32 SlotIdx = Day - 1;
+    if (CalData.OpenedSlotsInCalendar.Contains(SlotIdx))
+    {
+        return FAIResponse::Ok(FString::Printf(TEXT("FICSMAS calendar day %d already opened"), Day));
+    }
+
+    TMap<FString, int32> GrantedItems;
+    auto GrantUnlock = [&](UFGUnlock* Unlock)
+    {
+        if (!Unlock) return;
+        if (UFGUnlockGiveItem* GiveItem = Cast<UFGUnlockGiveItem>(Unlock))
+        {
+            for (const FItemAmount& Amt : GiveItem->GetItemsToGive())
+            {
+                if (Amt.ItemClass && Amt.Amount > 0)
+                {
+                    FInventoryStack Stack(Amt.Amount, Amt.ItemClass);
+                    const int32 Added = Inventory->AddStack(Stack, true);
+                    if (Added > 0)
+                    {
+                        GrantedItems.FindOrAdd(ItemShortName(Amt.ItemClass)) += Added;
+                    }
+                }
+            }
+        }
+        else if (UnlockSub)
+        {
+            Unlock->Apply(UnlockSub);
+        }
+    };
+
+    UFGUnlock* Primary = UFGCalendarRewards::GetSlotUnlock(RewardsCls, SlotIdx);
+    if (!Primary)
+    {
+        TArray<UFGUnlock*> RandUnlocks = UFGCalendarRewards::GetRandomUnlocks(RewardsCls);
+        if (RandUnlocks.Num() > 0)
+        {
+            Primary = RandUnlocks[SlotIdx % RandUnlocks.Num()];
+        }
+    }
+    GrantUnlock(Primary);
+    GrantUnlock(UFGCalendarRewards::GetSecondarySlotUnlock(RewardsCls, SlotIdx));
+
+    CalData.OpenedSlotsInCalendar.Add(SlotIdx);
+    EvSub->StoreCalendarData(RewardsCls, CalData);
+
+    TSharedPtr<FJsonObject> ItemsObj = MakeShared<FJsonObject>();
+    for (const auto& Pair : GrantedItems)
+    {
+        ItemsObj->SetNumberField(Pair.Key, Pair.Value);
+    }
+    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetNumberField(TEXT("day"), Day);
+    Data->SetObjectField(TEXT("granted_items"), ItemsObj);
+    return FAIResponse::Ok(FString::Printf(TEXT("Opened FICSMAS Advent Calendar day %d"), Day), Data);
 }

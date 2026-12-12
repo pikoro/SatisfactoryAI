@@ -172,6 +172,8 @@ void FAIHttpServer::RegisterRoutes()
     BindPostAction(TEXT("/connect/rail"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteConnectRail(Body); });
     BindPostAction(TEXT("/connect/wire"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteConnectWire(Body); });
     BindPostAction(TEXT("/train/timetable"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteTrainTimetable(Body); });
+    BindPostAction(TEXT("/sink/buy"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteSinkBuy(Body); });
+    BindPostAction(TEXT("/ficsmas/calendar"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteFicsmasCalendar(Body); });
     BindPostAction(TEXT("/power/reset_fuse"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>&) { return B.ExecuteResetFuse(); });
     BindPostAction(TEXT("/milestone/select"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteMilestoneSelect(Body); });
     BindPostAction(TEXT("/milestone/pay"), [](FAIWorldBridge& B, const TSharedPtr<FJsonObject>& Body) { return B.ExecuteMilestonePay(Body); });

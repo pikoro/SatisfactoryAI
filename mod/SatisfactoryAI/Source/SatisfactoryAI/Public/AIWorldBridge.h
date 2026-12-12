@@ -7,6 +7,7 @@ class AActor;
 class AFGBuildable;
 class AFGCharacterPlayer;
 class AFGResourceNode;
+class AFGResourceNodeBase;
 class UFGInventoryComponent;
 class UFGItemDescriptor;
 class UFGRecipe;
@@ -52,6 +53,8 @@ public:
     FAIResponse ExecuteConnectRail(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteConnectWire(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteTrainTimetable(const TSharedPtr<FJsonObject>& Body);
+    FAIResponse ExecuteSinkBuy(const TSharedPtr<FJsonObject>& Body);
+    FAIResponse ExecuteFicsmasCalendar(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteResetFuse();
     FAIResponse ExecuteMilestoneSelect(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteMilestonePay(const TSharedPtr<FJsonObject>& Body);
@@ -98,7 +101,7 @@ private:
     TSubclassOf<UFGRecipe> FindBuildableRecipeByType(UWorld* World, const FString& BuildableType) const;
     TSubclassOf<UFGSchematic> FindAvailableSchematicByName(UWorld* World, const FString& Name) const;
     AFGBuildable* FindBuildingById(UWorld* World, const FString& BuildingId) const;
-    AFGResourceNode* FindResourceNodeById(UWorld* World, const FString& NodeId) const;
+    AFGResourceNodeBase* FindResourceNodeById(UWorld* World, const FString& NodeId) const;
 
     // Inventory helpers
     static TSharedPtr<FJsonObject> SerializeInventory(UFGInventoryComponent* Inventory);
