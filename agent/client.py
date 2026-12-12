@@ -27,6 +27,8 @@ ACTION_ROUTES: dict[str, str] = {
     "drop_pod_open": "/drop_pod/open",
     "map_marker": "/map/marker",
     "map_reveal": "/map/reveal",
+    "mam_research": "/mam/research",
+    "mam_claim_hard_drive": "/mam/claim_hard_drive",
     "move": "/move",
     "wait": "/wait",
     "camera": "/camera",

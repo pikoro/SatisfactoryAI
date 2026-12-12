@@ -59,6 +59,8 @@ public:
     FAIResponse ExecuteDropPodOpen(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteMapMarker(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteMapReveal(const TSharedPtr<FJsonObject>& Body);
+    FAIResponse ExecuteMamResearch(const TSharedPtr<FJsonObject>& Body);
+    FAIResponse ExecuteMamClaimHardDrive(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteMove(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteWait(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteCamera(const TSharedPtr<FJsonObject>& Body);

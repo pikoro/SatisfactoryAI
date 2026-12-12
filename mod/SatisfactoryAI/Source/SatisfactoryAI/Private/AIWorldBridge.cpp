@@ -25,8 +25,12 @@
 #include "FGFoliageResourceUserData.h"
 #include "FGGamePhaseManager.h"
 #include "FGInventoryComponent.h"
+#include "FGHardDrive.h"
 #include "FGMapManager.h"
 #include "FGMapMarker.h"
+#include "FGResearchManager.h"
+#include "FGResearchTree.h"
+#include "FGResearchTreeNode.h"
 #include "FGPipeConnectionComponent.h"
 #include "FGPlayerController.h"
 #include "FGPlayerState.h"
@@ -1060,6 +1064,93 @@ FAIResponse FAIWorldBridge::BuildWorldState()
         PodArr.Add(MakeShared<FJsonValueObject>(PObj));
     }
     Root->SetArrayField(TEXT("drop_pods"), PodArr);
+
+    // 5d. MAM Research Trees & Hard Drive Library
+    if (AFGResearchManager* ResMgr = AFGResearchManager::Get(World))
+    {
+        AFGSchematicManager* SchMgr = AFGSchematicManager::Get(World);
+        TSharedPtr<FJsonObject> MamObj = MakeShared<FJsonObject>();
+        MamObj->SetBoolField(TEXT("is_researching"), ResMgr->IsAnyResearchBeingConducted());
+        if (TSubclassOf<UFGSchematic> Ongoing = ResMgr->GetResearchBeingConducted())
+        {
+            MamObj->SetStringField(TEXT("ongoing_schematic"), SchematicShortName(Ongoing));
+            MamObj->SetNumberField(TEXT("ongoing_time_left"), ResMgr->GetOngoingResearchTimeLeft(Ongoing));
+        }
+
+        TArray<TSharedPtr<FJsonValue>> TreeArr;
+        TArray<TSubclassOf<UFGResearchTree>> AllTrees;
+        ResMgr->GetAllResearchTrees(AllTrees);
+        for (TSubclassOf<UFGResearchTree> Tree : AllTrees)
+        {
+            if (!Tree)
+            {
+                continue;
+            }
+            TSharedPtr<FJsonObject> TObj = MakeShared<FJsonObject>();
+            TObj->SetStringField(TEXT("id"), NormalizeClassName(Tree.Get()));
+            TObj->SetStringField(TEXT("name"), UFGResearchTree::GetDisplayName(Tree).ToString());
+            TObj->SetBoolField(TEXT("unlocked"), ResMgr->IsResesearchTreeUnlocked(Tree));
+
+            TArray<TSharedPtr<FJsonValue>> NodeArr;
+            for (UFGResearchTreeNode* Node : UFGResearchTree::GetNodes(Tree))
+            {
+                if (!IsValid(Node))
+                {
+                    continue;
+                }
+                TSubclassOf<UFGSchematic> S = Node->GetNodeSchematic();
+                if (!S)
+                {
+                    continue;
+                }
+                TSharedPtr<FJsonObject> NObj = MakeShared<FJsonObject>();
+                NObj->SetStringField(TEXT("schematic"), SchematicShortName(S));
+                NObj->SetStringField(TEXT("name"), UFGSchematic::GetSchematicDisplayName(S).ToString());
+                NObj->SetBoolField(TEXT("purchased"), SchMgr ? SchMgr->IsSchematicPurchased(S) : false);
+                NObj->SetBoolField(TEXT("can_initiate"), ResMgr->CanResearchBeInitiated(S));
+                TSharedPtr<FJsonObject> CostsObj = MakeShared<FJsonObject>();
+                for (const FItemAmount& Cost : UFGSchematic::GetCost(S))
+                {
+                    if (Cost.ItemClass && Cost.Amount > 0)
+                    {
+                        CostsObj->SetNumberField(ItemShortName(Cost.ItemClass), Cost.Amount);
+                    }
+                }
+                NObj->SetObjectField(TEXT("costs"), CostsObj);
+                NodeArr.Add(MakeShared<FJsonValueObject>(NObj));
+            }
+            TObj->SetArrayField(TEXT("nodes"), NodeArr);
+            TreeArr.Add(MakeShared<FJsonValueObject>(TObj));
+        }
+        MamObj->SetArrayField(TEXT("trees"), TreeArr);
+
+        TArray<TSharedPtr<FJsonValue>> UnclaimedArr;
+        TArray<UFGHardDrive*> Unclaimed;
+        ResMgr->GetUnclaimedHardDrives(Unclaimed);
+        for (int32 i = 0; i < Unclaimed.Num(); ++i)
+        {
+            if (!IsValid(Unclaimed[i]))
+            {
+                continue;
+            }
+            TSharedPtr<FJsonObject> HObj = MakeShared<FJsonObject>();
+            HObj->SetNumberField(TEXT("index"), i);
+            TArray<TSharedPtr<FJsonValue>> OptArr;
+            TArray<TSubclassOf<UFGSchematic>> Opts;
+            Unclaimed[i]->GetSchematics(Opts);
+            for (TSubclassOf<UFGSchematic> Opt : Opts)
+            {
+                if (Opt)
+                {
+                    OptArr.Add(MakeShared<FJsonValueString>(SchematicShortName(Opt)));
+                }
+            }
+            HObj->SetArrayField(TEXT("schematics"), OptArr);
+            UnclaimedArr.Add(MakeShared<FJsonValueObject>(HObj));
+        }
+        MamObj->SetArrayField(TEXT("unclaimed_hard_drives"), UnclaimedArr);
+        Root->SetObjectField(TEXT("mam"), MamObj);
+    }
 
     // 6. Recent in-game chat messages (last 15)
     TArray<TSharedPtr<FJsonValue>> ChatArr;
@@ -2653,4 +2744,169 @@ FAIResponse FAIWorldBridge::ExecuteMapReveal(const TSharedPtr<FJsonObject>& Body
     Data->SetObjectField(TEXT("position"), MakeVectorJson(Target));
     Data->SetNumberField(TEXT("radius"), Radius);
     return FAIResponse::Ok(TEXT("Revealed map fog of war region"), Data);
+}
+
+FAIResponse FAIWorldBridge::ExecuteMamResearch(const TSharedPtr<FJsonObject>& Body)
+{
+    UWorld* World = GetGameWorld();
+    UFGInventoryComponent* AIInv = GetAIInventory(World);
+    AFGResearchManager* ResMgr = AFGResearchManager::Get(World);
+    AFGSchematicManager* SchMgr = AFGSchematicManager::Get(World);
+    if (!World || !AIInv || !ResMgr || !SchMgr)
+    {
+        return FAIResponse::Error(503, TEXT("World, inventory, ResearchManager, or SchematicManager not ready"));
+    }
+
+    const FString Target = Body->HasField(TEXT("schematic")) ? Body->GetStringField(TEXT("schematic")) : TEXT("");
+    if (Target.IsEmpty())
+    {
+        return FAIResponse::Error(400, TEXT("Missing 'schematic' (use a MAM node schematic name or 'HardDrive')"));
+    }
+
+    // Special mode: Hard Drive analysis — consumes 1 Hard Drive from AI inventory and rolls 2 real available alternate schematics!
+    if (Target.Equals(TEXT("HardDrive"), ESearchCase::IgnoreCase))
+    {
+        // Locate Desc_HardDrive_C in AI inventory
+        TSubclassOf<UFGItemDescriptor> HardDriveClass = nullptr;
+        const int32 NumSlots = AIInv->GetSizeLinear();
+        for (int32 SlotIdx = 0; SlotIdx < NumSlots; ++SlotIdx)
+        {
+            FInventoryStack Stack;
+            if (AIInv->GetStackFromIndex(SlotIdx, Stack) && Stack.HasItems() && Stack.Item.GetItemClass())
+            {
+                if (ItemShortName(Stack.Item.GetItemClass()).Equals(TEXT("HardDrive"), ESearchCase::IgnoreCase))
+                {
+                    HardDriveClass = Stack.Item.GetItemClass();
+                    break;
+                }
+            }
+        }
+        if (!HardDriveClass)
+        {
+            return FAIResponse::Error(409, TEXT("Missing HardDrive in AI inventory"));
+        }
+
+        TArray<TSubclassOf<UFGSchematic>> Rolled;
+        if (!ResMgr->GetAvailableAlternateSchematics({}, 2, Rolled) || Rolled.Num() == 0)
+        {
+            return FAIResponse::Error(409, TEXT("No alternate schematics currently available to roll"));
+        }
+
+        TArray<FItemAmount> Consume;
+        Consume.Add(FItemAmount(HardDriveClass, 1));
+        RemoveInventoryItems(AIInv, Consume);
+
+        TArray<TSharedPtr<FJsonValue>> OptArr;
+        for (TSubclassOf<UFGSchematic> Alt : Rolled)
+        {
+            if (Alt)
+            {
+                TSharedPtr<FJsonObject> AObj = MakeShared<FJsonObject>();
+                AObj->SetStringField(TEXT("schematic"), SchematicShortName(Alt));
+                AObj->SetStringField(TEXT("name"), UFGSchematic::GetSchematicDisplayName(Alt).ToString());
+                OptArr.Add(MakeShared<FJsonValueObject>(AObj));
+            }
+        }
+        TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+        Data->SetArrayField(TEXT("options"), OptArr);
+        return FAIResponse::Ok(TEXT("Scanned 1 Hard Drive; call /mam/claim_hard_drive with one of the rolled schematics"), Data);
+    }
+
+    // Standard MAM tree node research
+    ResMgr->UpdateUnlockedResearchTrees();
+    TSubclassOf<UFGSchematic> FoundSchematic = nullptr;
+    TArray<TSubclassOf<UFGResearchTree>> AllTrees;
+    ResMgr->GetAllResearchTrees(AllTrees);
+    for (TSubclassOf<UFGResearchTree> Tree : AllTrees)
+    {
+        if (!Tree) continue;
+        for (UFGResearchTreeNode* Node : UFGResearchTree::GetNodes(Tree))
+        {
+            if (!IsValid(Node)) continue;
+            TSubclassOf<UFGSchematic> S = Node->GetNodeSchematic();
+            if (!S) continue;
+            if (SchematicShortName(S).Equals(Target, ESearchCase::IgnoreCase) ||
+                UFGSchematic::GetSchematicDisplayName(S).ToString().Equals(Target, ESearchCase::IgnoreCase))
+            {
+                FoundSchematic = S;
+                break;
+            }
+        }
+        if (FoundSchematic) break;
+    }
+
+    if (!FoundSchematic)
+    {
+        return FAIResponse::Error(404, FString::Printf(TEXT("MAM research schematic not found: %s"), *Target));
+    }
+    if (SchMgr->IsSchematicPurchased(FoundSchematic))
+    {
+        return FAIResponse::Ok(FString::Printf(TEXT("MAM schematic already researched: %s"), *SchematicShortName(FoundSchematic)));
+    }
+    if (!ResMgr->CanResearchBeInitiated(FoundSchematic))
+    {
+        return FAIResponse::Error(409, FString::Printf(TEXT("MAM research prerequisites not met for: %s"), *SchematicShortName(FoundSchematic)));
+    }
+
+    const TArray<FItemAmount> Costs = UFGSchematic::GetCost(FoundSchematic);
+    FString MissingMsg;
+    if (!HasInventoryItems(AIInv, Costs, MissingMsg))
+    {
+        return FAIResponse::Error(409, MissingMsg);
+    }
+
+    RemoveInventoryItems(AIInv, Costs);
+    SchMgr->GiveAccessToSchematic(FoundSchematic, nullptr);
+    ResMgr->UpdateUnlockedResearchTrees();
+
+    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetStringField(TEXT("schematic"), SchematicShortName(FoundSchematic));
+    Data->SetStringField(TEXT("name"), UFGSchematic::GetSchematicDisplayName(FoundSchematic).ToString());
+    return FAIResponse::Ok(FString::Printf(TEXT("Completed MAM research: %s"), *UFGSchematic::GetSchematicDisplayName(FoundSchematic).ToString()), Data);
+}
+
+FAIResponse FAIWorldBridge::ExecuteMamClaimHardDrive(const TSharedPtr<FJsonObject>& Body)
+{
+    UWorld* World = GetGameWorld();
+    AFGResearchManager* ResMgr = AFGResearchManager::Get(World);
+    AFGSchematicManager* SchMgr = AFGSchematicManager::Get(World);
+    if (!World || !ResMgr || !SchMgr)
+    {
+        return FAIResponse::Error(503, TEXT("World, ResearchManager, or SchematicManager not ready"));
+    }
+
+    const FString Target = Body->HasField(TEXT("schematic")) ? Body->GetStringField(TEXT("schematic")) : TEXT("");
+    if (Target.IsEmpty())
+    {
+        return FAIResponse::Error(400, TEXT("Missing 'schematic' to claim"));
+    }
+
+    // Search all available alternate schematics + unclaimed hard drives for the requested schematic
+    TSubclassOf<UFGSchematic> Chosen = nullptr;
+    TArray<TSubclassOf<UFGSchematic>> AllSchematics;
+    SchMgr->GetAllSchematics(AllSchematics);
+    for (TSubclassOf<UFGSchematic> S : AllSchematics)
+    {
+        if (!S) continue;
+        if (SchematicShortName(S).Equals(Target, ESearchCase::IgnoreCase) ||
+            UFGSchematic::GetSchematicDisplayName(S).ToString().Equals(Target, ESearchCase::IgnoreCase))
+        {
+            Chosen = S;
+            break;
+        }
+    }
+    if (!Chosen)
+    {
+        return FAIResponse::Error(404, FString::Printf(TEXT("Alternate schematic not found: %s"), *Target));
+    }
+    if (SchMgr->IsSchematicPurchased(Chosen))
+    {
+        return FAIResponse::Ok(FString::Printf(TEXT("Schematic already unlocked: %s"), *SchematicShortName(Chosen)));
+    }
+
+    SchMgr->GiveAccessToSchematic(Chosen, nullptr);
+    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetStringField(TEXT("schematic"), SchematicShortName(Chosen));
+    Data->SetStringField(TEXT("name"), UFGSchematic::GetSchematicDisplayName(Chosen).ToString());
+    return FAIResponse::Ok(FString::Printf(TEXT("Claimed Hard Drive alternate schematic: %s"), *UFGSchematic::GetSchematicDisplayName(Chosen).ToString()), Data);
 }
