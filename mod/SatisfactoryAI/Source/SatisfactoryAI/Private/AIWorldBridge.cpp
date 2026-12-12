@@ -25,6 +25,7 @@
 #include "FGFoliageResourceUserData.h"
 #include "FGGamePhaseManager.h"
 #include "FGInventoryComponent.h"
+#include "FGItemPickup.h"
 #include "FGHardDrive.h"
 #include "FGMapManager.h"
 #include "FGMapMarker.h"
@@ -1152,6 +1153,34 @@ FAIResponse FAIWorldBridge::BuildWorldState()
         Root->SetObjectField(TEXT("mam"), MamObj);
     }
 
+    // 5e. Rare World Pickups (Mercer Spheres, Somersloops, Power Slugs)
+    TArray<TSharedPtr<FJsonValue>> PickupArr;
+    for (TActorIterator<AFGItemPickup> It(World); It; ++It)
+    {
+        AFGItemPickup* Pickup = *It;
+        if (!IsValid(Pickup) || Pickup->IsPickedUp())
+        {
+            continue;
+        }
+        TSubclassOf<UFGItemDescriptor> ItemCls = Pickup->GetPickupItemClass();
+        if (!ItemCls)
+        {
+            continue;
+        }
+        const FString ItemName = ItemShortName(ItemCls);
+        if (!ItemName.Contains(TEXT("WAT1")) && !ItemName.Contains(TEXT("WAT2")) && !ItemName.Contains(TEXT("Crystal")))
+        {
+            continue;
+        }
+        TSharedPtr<FJsonObject> PObj = MakeShared<FJsonObject>();
+        PObj->SetStringField(TEXT("id"), Pickup->GetName());
+        PObj->SetStringField(TEXT("item"), ItemName);
+        PObj->SetNumberField(TEXT("amount"), Pickup->GetPickupItems().NumItems);
+        PObj->SetObjectField(TEXT("position"), MakeVectorJson(Pickup->GetActorLocation()));
+        PickupArr.Add(MakeShared<FJsonValueObject>(PObj));
+    }
+    Root->SetArrayField(TEXT("world_pickups"), PickupArr);
+
     // 6. Recent in-game chat messages (last 15)
     TArray<TSharedPtr<FJsonValue>> ChatArr;
     if (AFGChatManager* ChatMgr = AFGChatManager::Get(World))
@@ -2053,14 +2082,27 @@ FAIResponse FAIWorldBridge::ExecuteGather(const TSharedPtr<FJsonObject>& Body)
         Body->HasField(TEXT("max_count")) ? static_cast<int32>(Body->GetNumberField(TEXT("max_count"))) : 25,
         1, 100);
     const bool bClearDeposits = Body->HasField(TEXT("clear_deposits")) ? Body->GetBoolField(TEXT("clear_deposits")) : true;
+    const bool bSkipFoliage = Body->HasField(TEXT("skip_foliage")) && Body->GetBoolField(TEXT("skip_foliage"));
+    const bool bCollectPickups = Body->HasField(TEXT("collect_pickups")) ? Body->GetBoolField(TEXT("collect_pickups")) : true;
+    const FString PickupIdFilter = Body->HasField(TEXT("pickup_id")) ? Body->GetStringField(TEXT("pickup_id")) : TEXT("");
+    TArray<FString> ItemFilters;
+    if (Body->HasField(TEXT("item_filter")))
+    {
+        for (const TSharedPtr<FJsonValue>& Val : Body->GetArrayField(TEXT("item_filter")))
+        {
+            if (Val.IsValid()) ItemFilters.Add(Val->AsString());
+        }
+    }
 
     SetAIPosition(World, Center);
 
     TMap<FString, int32> GatheredTotals;
     int32 FoliageRemoved = 0;
     int32 DepositsCleared = 0;
+    int32 PickupsCollected = 0;
 
     // 1. Harvest real foliage instances via AFGFoliageRemovalSubsystem
+    if (!bSkipFoliage)
     if (AFGFoliageRemovalSubsystem* FoliageSub = AFGFoliageRemovalSubsystem::Get(World))
     {
         TMap<UHierarchicalInstancedStaticMeshComponent*, TArray<int32>> Found;
@@ -2151,6 +2193,73 @@ FAIResponse FAIWorldBridge::ExecuteGather(const TSharedPtr<FJsonObject>& Body)
         }
     }
 
+    // 3. Collect world item pickups (Mercer Spheres, Somersloops, Power Slugs, debris pickups)
+    if (bCollectPickups)
+    {
+        TArray<AFGItemPickup*> PickupsToTake;
+        for (TActorIterator<AFGItemPickup> It(World); It; ++It)
+        {
+            AFGItemPickup* Pickup = *It;
+            if (!IsValid(Pickup) || Pickup->IsPickedUp())
+            {
+                continue;
+            }
+            if (!PickupIdFilter.IsEmpty())
+            {
+                if (Pickup->GetName().Equals(PickupIdFilter, ESearchCase::IgnoreCase))
+                {
+                    PickupsToTake.Add(Pickup);
+                    break;
+                }
+                continue;
+            }
+            if (FVector::Dist(Center, Pickup->GetActorLocation()) > Radius)
+            {
+                continue;
+            }
+            TSubclassOf<UFGItemDescriptor> ItemCls = Pickup->GetPickupItemClass();
+            if (!ItemCls)
+            {
+                continue;
+            }
+            const FString ItemName = ItemShortName(ItemCls);
+            if (ItemFilters.Num() > 0)
+            {
+                bool bMatched = false;
+                for (const FString& F : ItemFilters)
+                {
+                    if (ItemName.Contains(F))
+                    {
+                        bMatched = true;
+                        break;
+                    }
+                }
+                if (!bMatched) continue;
+            }
+            PickupsToTake.Add(Pickup);
+        }
+        for (AFGItemPickup* Pickup : PickupsToTake)
+        {
+            FInventoryStack Stack = Pickup->GetPickupItems();
+            if (!Stack.HasItems() || !Stack.Item.GetItemClass())
+            {
+                continue;
+            }
+            const FString ItemName = ItemShortName(Stack.Item.GetItemClass());
+            const int32 Added = Inventory->AddStack(Stack, true);
+            if (Added > 0)
+            {
+                GatheredTotals.FindOrAdd(ItemName) += Added;
+                Pickup->ClearPickup();
+                if (Pickup->GetDestroyOnPickup())
+                {
+                    Pickup->Destroy();
+                }
+                ++PickupsCollected;
+            }
+        }
+    }
+
     TSharedPtr<FJsonObject> ItemsObj = MakeShared<FJsonObject>();
     for (const auto& Pair : GatheredTotals)
     {
@@ -2160,9 +2269,10 @@ FAIResponse FAIWorldBridge::ExecuteGather(const TSharedPtr<FJsonObject>& Body)
     TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetNumberField(TEXT("foliage_removed"), FoliageRemoved);
     Data->SetNumberField(TEXT("deposits_cleared"), DepositsCleared);
+    Data->SetNumberField(TEXT("pickups_collected"), PickupsCollected);
     Data->SetObjectField(TEXT("gathered"), ItemsObj);
     return FAIResponse::Ok(
-        FString::Printf(TEXT("Gathered %d foliage and cleared %d boulders"), FoliageRemoved, DepositsCleared),
+        FString::Printf(TEXT("Gathered %d foliage, cleared %d boulders, collected %d pickups"), FoliageRemoved, DepositsCleared, PickupsCollected),
         Data);
 }
 
