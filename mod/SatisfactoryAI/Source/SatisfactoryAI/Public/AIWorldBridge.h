@@ -49,7 +49,9 @@ public:
     FAIResponse ExecuteConfigure(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteConnectBelt(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteConnectPipe(const TSharedPtr<FJsonObject>& Body);
+    FAIResponse ExecuteConnectRail(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteConnectWire(const TSharedPtr<FJsonObject>& Body);
+    FAIResponse ExecuteTrainTimetable(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteResetFuse();
     FAIResponse ExecuteMilestoneSelect(const TSharedPtr<FJsonObject>& Body);
     FAIResponse ExecuteMilestonePay(const TSharedPtr<FJsonObject>& Body);

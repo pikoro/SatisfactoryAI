@@ -34,6 +34,14 @@
 #include "FGResearchTreeNode.h"
 #include "FGPipeConnectionComponent.h"
 #include "FGPipeConnectionComponentHyper.h"
+#include "Buildables/FGBuildableRailroadStation.h"
+#include "Buildables/FGBuildableTrainPlatformCargo.h"
+#include "FGRailroadSubsystem.h"
+#include "FGRailroadTimeTable.h"
+#include "FGRailroadTrackConnectionComponent.h"
+#include "FGTrain.h"
+#include "FGTrainStationIdentifier.h"
+#include "Hologram/FGRailroadTrackHologram.h"
 #include "FGPlayerController.h"
 #include "FGPlayerState.h"
 #include "FGPowerCircuit.h"
@@ -1502,6 +1510,25 @@ FAIResponse FAIWorldBridge::ExecuteConfigure(const TSharedPtr<FJsonObject>& Body
         if (AFGBuildableFactory* Factory = Cast<AFGBuildableFactory>(Building))
         {
             Factory->SetIsProductionPaused(Body->GetBoolField(TEXT("standby")));
+        }
+    }
+
+    if (Body->HasField(TEXT("station_name")))
+    {
+        if (AFGBuildableRailroadStation* Station = Cast<AFGBuildableRailroadStation>(Building))
+        {
+            if (AFGTrainStationIdentifier* Ident = Station->GetStationIdentifier())
+            {
+                Ident->SetStationName(FText::FromString(Body->GetStringField(TEXT("station_name"))));
+            }
+        }
+    }
+
+    if (Body->HasField(TEXT("load_mode")))
+    {
+        if (AFGBuildableTrainPlatformCargo* Cargo = Cast<AFGBuildableTrainPlatformCargo>(Building))
+        {
+            Cargo->SetIsInLoadMode(Body->GetBoolField(TEXT("load_mode")));
         }
     }
 
@@ -3065,4 +3092,279 @@ FAIResponse FAIWorldBridge::ExecuteMamClaimHardDrive(const TSharedPtr<FJsonObjec
     Data->SetStringField(TEXT("schematic"), SchematicShortName(Chosen));
     Data->SetStringField(TEXT("name"), UFGSchematic::GetSchematicDisplayName(Chosen).ToString());
     return FAIResponse::Ok(FString::Printf(TEXT("Claimed Hard Drive alternate schematic: %s"), *UFGSchematic::GetSchematicDisplayName(Chosen).ToString()), Data);
+}
+
+// ============================================================================
+// POST /connect/rail (Railway track spline between buildings or world positions)
+// ============================================================================
+FAIResponse FAIWorldBridge::ExecuteConnectRail(const TSharedPtr<FJsonObject>& Body)
+{
+    UWorld* World = GetGameWorld();
+    AActor* Owner = GetAIOwnerActor(World);
+    if (!World || !Owner)
+    {
+        return FAIResponse::Error(503, TEXT("World or AI owner not ready"));
+    }
+
+    AActor* FromActor = nullptr;
+    AActor* ToActor = nullptr;
+    FVector StartLoc = FVector::ZeroVector;
+    FVector EndLoc = FVector::ZeroVector;
+    bool bHasStart = false;
+    bool bHasEnd = false;
+
+    if (Body->HasField(TEXT("from_building")) && !Body->GetStringField(TEXT("from_building")).IsEmpty())
+    {
+        FromActor = FindBuildingById(World, Body->GetStringField(TEXT("from_building")));
+        if (!FromActor)
+        {
+            return FAIResponse::Error(400, TEXT("Unknown from_building"));
+        }
+        TArray<UFGRailroadTrackConnectionComponent*> Conns;
+        FromActor->GetComponents<UFGRailroadTrackConnectionComponent>(Conns);
+        for (UFGRailroadTrackConnectionComponent* C : Conns)
+        {
+            if (C && !C->IsConnected())
+            {
+                StartLoc = C->GetComponentLocation();
+                bHasStart = true;
+                break;
+            }
+        }
+        if (!bHasStart && Conns.Num() > 0 && Conns[0])
+        {
+            StartLoc = Conns[0]->GetComponentLocation();
+            bHasStart = true;
+        }
+    }
+    if (!bHasStart && Body->HasField(TEXT("from_position")))
+    {
+        const TSharedPtr<FJsonObject> P = Body->GetObjectField(TEXT("from_position"));
+        if (P.IsValid())
+        {
+            StartLoc = FVector(P->GetNumberField(TEXT("x")), P->GetNumberField(TEXT("y")), P->GetNumberField(TEXT("z")));
+            bHasStart = true;
+        }
+    }
+
+    if (Body->HasField(TEXT("to_building")) && !Body->GetStringField(TEXT("to_building")).IsEmpty())
+    {
+        ToActor = FindBuildingById(World, Body->GetStringField(TEXT("to_building")));
+        if (!ToActor)
+        {
+            return FAIResponse::Error(400, TEXT("Unknown to_building"));
+        }
+        TArray<UFGRailroadTrackConnectionComponent*> Conns;
+        ToActor->GetComponents<UFGRailroadTrackConnectionComponent>(Conns);
+        for (UFGRailroadTrackConnectionComponent* C : Conns)
+        {
+            if (C && !C->IsConnected())
+            {
+                EndLoc = C->GetComponentLocation();
+                bHasEnd = true;
+                break;
+            }
+        }
+        if (!bHasEnd && Conns.Num() > 0 && Conns[0])
+        {
+            EndLoc = Conns[0]->GetComponentLocation();
+            bHasEnd = true;
+        }
+    }
+    if (!bHasEnd && Body->HasField(TEXT("to_position")))
+    {
+        const TSharedPtr<FJsonObject> P = Body->GetObjectField(TEXT("to_position"));
+        if (P.IsValid())
+        {
+            EndLoc = FVector(P->GetNumberField(TEXT("x")), P->GetNumberField(TEXT("y")), P->GetNumberField(TEXT("z")));
+            bHasEnd = true;
+        }
+    }
+
+    if (!bHasStart || !bHasEnd)
+    {
+        return FAIResponse::Error(400, TEXT("Provide from_building/from_position and to_building/to_position"));
+    }
+
+    TSubclassOf<UFGRecipe> TrackRecipe = FindBuildableRecipeByType(World, TEXT("RailroadTrack"));
+    if (!TrackRecipe)
+    {
+        return FAIResponse::Error(409, TEXT("RailroadTrack recipe not unlocked"));
+    }
+
+    AFGRailroadTrackHologram* TrackHolo = Cast<AFGRailroadTrackHologram>(
+        AFGHologram::SpawnHologramFromRecipe(TrackRecipe, Owner, StartLoc, Cast<APawn>(Owner)));
+    if (!TrackHolo)
+    {
+        return FAIResponse::Error(500, TEXT("Failed to spawn railroad track hologram"));
+    }
+
+    TrackHolo->ResetConstructDisqualifiers();
+    TrackHolo->SetActorHiddenInGame(false);
+
+    FHitResult StartHit;
+    StartHit.bBlockingHit = true;
+    StartHit.Location = StartLoc;
+    StartHit.ImpactPoint = StartLoc;
+    StartHit.ImpactNormal = FVector::UpVector;
+    StartHit.Normal = FVector::UpVector;
+    if (FromActor)
+    {
+        StartHit.Component = FromActor->FindComponentByClass<UPrimitiveComponent>();
+        StartHit.HitObjectHandle = FActorInstanceHandle(FromActor);
+    }
+    TrackHolo->PreHologramPlacement(StartHit, true);
+    if (!FromActor || !TrackHolo->TrySnapToActor(StartHit))
+    {
+        TrackHolo->SetHologramLocationAndRotation(StartHit);
+    }
+    TrackHolo->PostHologramPlacement(StartHit, true);
+    TrackHolo->DoMultiStepPlacement(false);
+
+    FHitResult EndHit;
+    EndHit.bBlockingHit = true;
+    EndHit.Location = EndLoc;
+    EndHit.ImpactPoint = EndLoc;
+    EndHit.ImpactNormal = FVector::UpVector;
+    EndHit.Normal = FVector::UpVector;
+    if (ToActor)
+    {
+        EndHit.Component = ToActor->FindComponentByClass<UPrimitiveComponent>();
+        EndHit.HitObjectHandle = FActorInstanceHandle(ToActor);
+    }
+    TrackHolo->PreHologramPlacement(EndHit, true);
+    if (!ToActor || !TrackHolo->TrySnapToActor(EndHit))
+    {
+        TrackHolo->SetHologramLocationAndRotation(EndHit);
+    }
+    TrackHolo->PostHologramPlacement(EndHit, true);
+    TrackHolo->SetActorHiddenInGame(false);
+    TrackHolo->ValidatePlacementAndCost(GetAIInventory(World));
+
+    if (!TrackHolo->CanConstruct())
+    {
+        TArray<TSubclassOf<UFGConstructDisqualifier>> Disqualifiers;
+        TrackHolo->GetConstructDisqualifiers(Disqualifiers);
+        TArray<FString> Reasons;
+        for (TSubclassOf<UFGConstructDisqualifier> D : Disqualifiers)
+        {
+            if (D && !D->GetName().Contains(TEXT("FGCDInitializing")))
+            {
+                Reasons.Add(D->GetName());
+            }
+        }
+        if (Reasons.Num() > 0)
+        {
+            TrackHolo->Destroy();
+            return FAIResponse::Error(409, FString::Printf(TEXT("Rail placement invalid: %s"), *FString::Join(Reasons, TEXT(", "))));
+        }
+    }
+
+    TArray<AActor*> Constructed;
+    FNetConstructionID NetId;
+    AActor* BuiltTrack = TrackHolo->Construct(Constructed, NetId);
+    TrackHolo->Destroy();
+
+    if (!BuiltTrack)
+    {
+        return FAIResponse::Error(409, TEXT("RailroadTrack construction failed"));
+    }
+
+    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetStringField(TEXT("id"), BuiltTrack->GetName());
+    return FAIResponse::Ok(FString::Printf(TEXT("Constructed railroad track %s"), *BuiltTrack->GetName()), Data);
+}
+
+// ============================================================================
+// POST /train/timetable (Configure train stops, name, and self-driving autopilot)
+// ============================================================================
+FAIResponse FAIWorldBridge::ExecuteTrainTimetable(const TSharedPtr<FJsonObject>& Body)
+{
+    UWorld* World = GetGameWorld();
+    AFGRailroadSubsystem* RailSub = World ? AFGRailroadSubsystem::Get(World) : nullptr;
+    if (!World || !RailSub)
+    {
+        return FAIResponse::Error(503, TEXT("World or RailroadSubsystem not ready"));
+    }
+
+    TArray<AFGTrain*> Trains;
+    RailSub->GetAllTrains(Trains);
+    if (Trains.Num() == 0)
+    {
+        return FAIResponse::Error(404, TEXT("No trains exist in world"));
+    }
+
+    AFGTrain* TargetTrain = nullptr;
+    const FString TrainId = Body->HasField(TEXT("train_id")) ? Body->GetStringField(TEXT("train_id")) : TEXT("");
+    const FString TrainName = Body->HasField(TEXT("train_name")) ? Body->GetStringField(TEXT("train_name")) : TEXT("");
+    for (AFGTrain* T : Trains)
+    {
+        if (!IsValid(T)) continue;
+        if (!TrainId.IsEmpty() && T->GetName().Equals(TrainId, ESearchCase::IgnoreCase))
+        {
+            TargetTrain = T;
+            break;
+        }
+        if (!TrainName.IsEmpty() && T->GetTrainName().ToString().Equals(TrainName, ESearchCase::IgnoreCase))
+        {
+            TargetTrain = T;
+            break;
+        }
+    }
+    if (!TargetTrain)
+    {
+        TargetTrain = Trains[0];
+    }
+
+    if (Body->HasField(TEXT("new_name")) && !Body->GetStringField(TEXT("new_name")).IsEmpty())
+    {
+        TargetTrain->SetTrainName(FText::FromString(Body->GetStringField(TEXT("new_name"))));
+    }
+
+    TArray<AFGTrainStationIdentifier*> AllStations;
+    RailSub->GetAllTrainStations(AllStations);
+
+    if (Body->HasField(TEXT("stops")))
+    {
+        const TArray<TSharedPtr<FJsonValue>>& StopsJson = Body->GetArrayField(TEXT("stops"));
+        TArray<FTimeTableStop> Stops;
+        for (const TSharedPtr<FJsonValue>& Val : StopsJson)
+        {
+            const FString Key = Val->AsString();
+            AFGTrainStationIdentifier* Matched = nullptr;
+            for (AFGTrainStationIdentifier* S : AllStations)
+            {
+                if (!IsValid(S)) continue;
+                if (S->GetStationName().ToString().Equals(Key, ESearchCase::IgnoreCase) ||
+                    (S->GetStation() && S->GetStation()->GetName().Equals(Key, ESearchCase::IgnoreCase)))
+                {
+                    Matched = S;
+                    break;
+                }
+            }
+            if (!Matched)
+            {
+                return FAIResponse::Error(404, FString::Printf(TEXT("Train station not found: %s"), *Key));
+            }
+            FTimeTableStop Stop;
+            Stop.Station = Matched;
+            Stops.Add(Stop);
+        }
+
+        AFGRailroadTimeTable* TT = TargetTrain->HasTimeTable() ? TargetTrain->GetTimeTable() : TargetTrain->NewTimeTable();
+        if (!TT)
+        {
+            return FAIResponse::Error(500, TEXT("Failed to create train timetable"));
+        }
+        TT->SetStops(Stops);
+    }
+
+    const bool bSelfDriving = Body->HasField(TEXT("self_driving")) ? Body->GetBoolField(TEXT("self_driving")) : true;
+    TargetTrain->SetSelfDrivingEnabled(bSelfDriving);
+
+    TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetStringField(TEXT("train_id"), TargetTrain->GetName());
+    Data->SetStringField(TEXT("train_name"), TargetTrain->GetTrainName().ToString());
+    Data->SetBoolField(TEXT("self_driving"), bSelfDriving);
+    return FAIResponse::Ok(FString::Printf(TEXT("Configured timetable for train %s"), *TargetTrain->GetName()), Data);
 }
