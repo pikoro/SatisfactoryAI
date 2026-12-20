@@ -86,7 +86,7 @@ def _compact_world_state(state: dict[str, Any]) -> dict[str, Any]:
 
     buildings = list(state.get("buildings", []))
     buildings.sort(key=lambda b: dist(b.get("position", {})))
-    nearest_buildings = buildings[:25]
+    nearest_buildings = buildings[:15]
     nearest_ids = {b.get("id") for b in nearest_buildings}
     compact["total_buildings"] = len(buildings)
     compact["buildings"] = nearest_buildings
@@ -97,7 +97,7 @@ def _compact_world_state(state: dict[str, Any]) -> dict[str, Any]:
         if b.get("from_building") in nearest_ids or b.get("to_building") in nearest_ids
     ]
     compact["total_belts"] = len(state.get("belts", []))
-    compact["belts"] = belts[:25]
+    compact["belts"] = belts[:15]
 
     wires = [
         w
@@ -105,19 +105,26 @@ def _compact_world_state(state: dict[str, Any]) -> dict[str, Any]:
         if w.get("from_building") in nearest_ids or w.get("to_building") in nearest_ids
     ]
     compact["total_wires"] = len(state.get("wires", []))
-    compact["wires"] = wires[:25]
+    compact["wires"] = wires[:15]
 
     chat = list(state.get("chat_messages", []))
-    compact["chat_messages"] = chat[-10:]
+    compact["chat_messages"] = chat[-8:]
+
+    # Trim large secondary world lists so local LLMs stay well under 8k-10k context
+    for heavy_key in ("drop_pods", "mam", "world_pickups", "ficsmas", "trains", "train_stations", "drone_stations"):
+        compact.pop(heavy_key, None)
 
     prog = dict(state.get("progression", {}))
     completed = set(prog.get("completed_milestones", []))
     avail = [m for m in prog.get("available_milestones", []) if m.get("name") not in completed]
-    prog["available_milestones"] = avail[:8]
-    if len(prog.get("unlocked_recipes", [])) > 60:
-        prog["unlocked_recipes"] = prog["unlocked_recipes"][:60]
-    if len(prog.get("unlocked_buildables", [])) > 40:
-        prog["unlocked_buildables"] = prog["unlocked_buildables"][:40]
+    prog["available_milestones"] = avail[:5]
+    if len(prog.get("completed_milestones", [])) > 10:
+        prog["completed_milestones_count"] = len(prog["completed_milestones"])
+        prog["completed_milestones"] = prog["completed_milestones"][-5:]
+    if len(prog.get("unlocked_recipes", [])) > 30:
+        prog["unlocked_recipes"] = prog["unlocked_recipes"][:30]
+    if len(prog.get("unlocked_buildables", [])) > 25:
+        prog["unlocked_buildables"] = prog["unlocked_buildables"][:25]
     compact["progression"] = prog
     return compact
 
