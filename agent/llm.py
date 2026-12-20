@@ -84,10 +84,40 @@ def _compact_world_state(state: dict[str, Any]) -> dict[str, Any]:
     )
     compact["resource_nodes"] = nodes[:15]
 
+    buildings = list(state.get("buildings", []))
+    buildings.sort(key=lambda b: dist(b.get("position", {})))
+    nearest_buildings = buildings[:25]
+    nearest_ids = {b.get("id") for b in nearest_buildings}
+    compact["total_buildings"] = len(buildings)
+    compact["buildings"] = nearest_buildings
+
+    belts = [
+        b
+        for b in state.get("belts", [])
+        if b.get("from_building") in nearest_ids or b.get("to_building") in nearest_ids
+    ]
+    compact["total_belts"] = len(state.get("belts", []))
+    compact["belts"] = belts[:25]
+
+    wires = [
+        w
+        for w in state.get("wires", [])
+        if w.get("from_building") in nearest_ids or w.get("to_building") in nearest_ids
+    ]
+    compact["total_wires"] = len(state.get("wires", []))
+    compact["wires"] = wires[:25]
+
+    chat = list(state.get("chat_messages", []))
+    compact["chat_messages"] = chat[-10:]
+
     prog = dict(state.get("progression", {}))
     completed = set(prog.get("completed_milestones", []))
     avail = [m for m in prog.get("available_milestones", []) if m.get("name") not in completed]
     prog["available_milestones"] = avail[:8]
+    if len(prog.get("unlocked_recipes", [])) > 60:
+        prog["unlocked_recipes"] = prog["unlocked_recipes"][:60]
+    if len(prog.get("unlocked_buildables", [])) > 40:
+        prog["unlocked_buildables"] = prog["unlocked_buildables"][:40]
     compact["progression"] = prog
     return compact
 
